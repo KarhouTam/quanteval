@@ -1,0 +1,1230 @@
+"""Agent-first Typer CLI for QuantEval v2.0."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import typer
+import yaml
+from pydantic import ValidationError
+from rich.console import Console
+from rich.table import Table
+
+from quanteval.data import (
+    DataCatalog,
+    infer_timeframe,
+    load_ohlcv_file,
+    resample_bars,
+)
+from quanteval.data.providers import slice_ohlcv_frame
+from quanteval.dsl import IndicatorSpec, StrategySpec, export_json_schemas
+from quanteval.engine import FastBacktestEngine
+from quanteval.exceptions import DSLError, QuantEvalError
+from quanteval.options import BlackScholesOptionOverlay
+from quanteval.pine import (
+    PineV6Compiler,
+    PineV6Validator,
+    PineValidationResult,
+    PyneCoreBackend,
+    PyneCoreCompiler,
+    TradingViewParityChecker,
+)
+from quanteval.reporting import save_html_report
+from quanteval.rsi import (
+    ExperimentLedger,
+    GateConfig,
+    LedgerEntry,
+    PromotionPipeline,
+    SearchEngine,
+)
+from quanteval.types import (
+    BacktestResult,
+    ExecutionConfig,
+    OptionOverlayConfig,
+    OptionOverlayResult,
+    Timeframe,
+)
+
+app = typer.Typer(
+    name='quanteval',
+    help='US equities & options quantitative research, RSI search, and Pine v6 CLI.',
+    no_args_is_help=True,
+    pretty_exceptions_enable=False,
+)
+data_app = typer.Typer(help='Fetch, import, resample, and inspect US market OHLCV data.')
+schema_app = typer.Typer(help='Export JSON Schemas for DSL specifications.')
+pine_app = typer.Typer(help='Compile DSL specs to Pine Script v6 / @pyne and verify parity.')
+ledger_app = typer.Typer(help='Query, inspect, and diagnose the RSI experiment ledger.')
+
+app.add_typer(data_app, name='data')
+app.add_typer(schema_app, name='schema')
+app.add_typer(pine_app, name='pine')
+app.add_typer(ledger_app, name='ledger')
+
+
+class _ConfiguredOptionOverlay(BlackScholesOptionOverlay):
+    """Adapter supplying CLI-configured OptionOverlayConfig defaults to PromotionPipeline."""
+
+    def __init__(self, default_config: OptionOverlayConfig) -> None:
+        super().__init__()
+        self._default_config = default_config
+
+    def simulate(
+        self,
+        underlying_result: BacktestResult,
+        config: OptionOverlayConfig | None = None,
+        *,
+        iv_series: pd.Series | None = None,
+    ) -> OptionOverlayResult:
+        return super().simulate(
+            underlying_result,
+            config=config if config is not None else self._default_config,
+            iv_series=iv_series,
+        )
+
+
+def _sanitize_json(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, pd.Timestamp):
+        return obj.isoformat()
+    return obj
+
+
+def _emit_json(payload: Any) -> None:
+    clean = _sanitize_json(payload)
+    typer.echo(json.dumps(clean, indent=2, default=str))
+
+
+def _fail(message: str, *, json_output: bool = False, extra: dict[str, Any] | None = None) -> None:
+    if json_output:
+        payload: dict[str, Any] = {'error': message}
+        if extra:
+            payload.update(extra)
+        _emit_json(payload)
+    else:
+        typer.echo(f'Error: {message}', err=True)
+    raise typer.Exit(code=1)
+
+
+def _load_any_spec(spec_path: Path) -> IndicatorSpec | StrategySpec:
+    if not spec_path.exists():
+        raise DSLError(f'Spec file not found: {spec_path}')
+    text = spec_path.read_text(encoding='utf-8')
+    try:
+        raw = json.loads(text) if spec_path.suffix.lower() == '.json' else yaml.safe_load(text)
+    except Exception as exc:
+        raise DSLError(f'Failed to parse {spec_path}: {exc}') from exc
+    if not isinstance(raw, dict):
+        raise DSLError(f'Spec file must deserialize to a mapping: {spec_path}')
+    kind = raw.get('kind')
+    if kind == 'indicator' or (kind is None and 'outputs' in raw):
+        return IndicatorSpec.model_validate(raw)
+    return StrategySpec.model_validate(raw)
+
+
+def _load_strategy_spec(spec_path: Path) -> StrategySpec:
+    if not spec_path.exists():
+        raise DSLError(f'Strategy spec file not found: {spec_path}')
+    return StrategySpec.load(spec_path)
+
+
+def _load_bars(
+    *,
+    symbol: str,
+    timeframe: Timeframe,
+    data_path: Path | None,
+    provider: str,
+    cache_dir: Path,
+    start: str | None,
+    end: str | None,
+    rth_only: bool = True,
+) -> pd.DataFrame:
+    if data_path is not None:
+        df = load_ohlcv_file(data_path)
+        if start is not None or end is not None:
+            df = slice_ohlcv_frame(df, start=start, end=end)
+        inferred = infer_timeframe(df)
+        if inferred is not None and inferred.minutes < timeframe.minutes:
+            df = resample_bars(df, timeframe, rth_only=rth_only)
+        return df
+
+    catalog = DataCatalog(cache_dir=cache_dir, default_provider=provider)
+    return catalog.load_bars(
+        symbol,
+        timeframe,
+        start=start,
+        end=end,
+        provider=provider,
+        rth_only=rth_only,
+    )
+
+
+def _make_engine(backend: str) -> FastBacktestEngine | PyneCoreBackend:
+    key = backend.strip().lower()
+    if key == 'fast':
+        return FastBacktestEngine()
+    if key == 'pynecore':
+        return PyneCoreBackend()
+    raise QuantEvalError(f"Unsupported backend '{backend}'. Expected 'fast' or 'pynecore'.")
+
+
+def _dataframe_metadata(df: pd.DataFrame) -> dict[str, Any]:
+    inferred = infer_timeframe(df)
+    return {
+        'rows': len(df),
+        'start': df.index[0].isoformat() if len(df) > 0 else None,
+        'end': df.index[-1].isoformat() if len(df) > 0 else None,
+        'inferred_timeframe': inferred.value if inferred is not None else None,
+        'columns': list(df.columns),
+    }
+
+
+# ---------------------------------------------------------------------------
+# data subcommands
+# ---------------------------------------------------------------------------
+
+
+@data_app.command('fetch')
+def data_fetch(
+    symbol: str = typer.Argument(..., help='US equity or ETF symbol (e.g. QQQ, SPY).'),
+    tf: str = typer.Option('5m', '--tf', '--timeframe', help='Bar timeframe (1m, 5m, 1h, 4h, 1d).'),
+    provider: str = typer.Option(
+        'yfinance', '--provider', help='Data provider (yfinance, alpaca).'
+    ),
+    start: str | None = typer.Option(None, '--start', help='Inclusive start date/timestamp.'),
+    end: str | None = typer.Option(None, '--end', help='Inclusive end date/timestamp.'),
+    cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
+    refresh: bool = typer.Option(False, '--refresh/--no-refresh', help='Bypass local cache.'),
+    rth_only: bool = typer.Option(True, '--rth-only/--no-rth-only', help='Filter to US RTH.'),
+    out: Path | None = typer.Option(None, '--out', help='Optional output Parquet/CSV path.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Fetch OHLCV bars from a provider and cache them in Parquet."""
+    try:
+        timeframe = Timeframe.parse(tf)
+        catalog = DataCatalog(cache_dir=cache_dir, default_provider=provider)
+        df = catalog.load_bars(
+            symbol,
+            timeframe,
+            start=start,
+            end=end,
+            provider=provider,
+            refresh=refresh,
+            rth_only=rth_only,
+        )
+        if out is not None:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            if out.suffix.lower() == '.csv':
+                df.to_csv(out)
+            else:
+                df.to_parquet(out)
+
+        payload = {
+            'symbol': symbol.strip().upper(),
+            'timeframe': timeframe.value,
+            'provider': provider.strip().lower(),
+            'out': str(out) if out is not None else None,
+            **_dataframe_metadata(df),
+        }
+        if json_output:
+            _emit_json(payload)
+            return
+        Console().print(
+            f'Fetched {payload["rows"]} bars for {payload["symbol"]} ({payload["timeframe"]}) '
+            f'[{payload["start"]} -> {payload["end"]}]'
+        )
+    except (QuantEvalError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+@data_app.command('import-file')
+def data_import_file(
+    path: Path = typer.Argument(..., help='Local Parquet or CSV (incl. TradingView export).'),
+    symbol: str = typer.Option(..., '--symbol', '-s', help='Symbol name for catalog storage.'),
+    tf: str = typer.Option('5m', '--tf', '--timeframe', help='Bar timeframe (1m, 5m, 1h, 4h, 1d).'),
+    provider: str = typer.Option('local', '--provider', help='Catalog provider namespace.'),
+    cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
+    rth_only: bool = typer.Option(False, '--rth-only/--no-rth-only', help='Filter to US RTH.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Import a local Parquet/CSV file into the Parquet bar catalog."""
+    try:
+        timeframe = Timeframe.parse(tf)
+        catalog = DataCatalog(cache_dir=cache_dir)
+        df = catalog.import_file(
+            path,
+            symbol=symbol,
+            timeframe=timeframe,
+            provider=provider,
+            rth_only=rth_only,
+        )
+        payload = {
+            'source': str(path),
+            'symbol': symbol.strip().upper(),
+            'timeframe': timeframe.value,
+            'provider': provider.strip().lower(),
+            'cache_path': str(catalog.store.path_for(provider, symbol, timeframe)),
+            **_dataframe_metadata(df),
+        }
+        if json_output:
+            _emit_json(payload)
+            return
+        Console().print(
+            f'Imported {payload["rows"]} bars for {payload["symbol"]} ({payload["timeframe"]}) '
+            f'into {payload["cache_path"]}'
+        )
+    except (QuantEvalError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+@data_app.command('resample')
+def data_resample(
+    path: Path = typer.Argument(..., help='Input OHLCV Parquet/CSV file.'),
+    to: str = typer.Option(..., '--to', '--tf', help='Target timeframe (5m, 1h, 4h, 1d).'),
+    out: Path | None = typer.Option(None, '--out', '-o', help='Output Parquet/CSV file.'),
+    rth_only: bool = typer.Option(True, '--rth-only/--no-rth-only', help='Filter to US RTH.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Resample an OHLCV file using TradingView-aligned 09:30 ET anchoring."""
+    try:
+        target_tf = Timeframe.parse(to)
+        raw_df = load_ohlcv_file(path)
+        resampled = resample_bars(raw_df, target_tf, rth_only=rth_only)
+        if out is not None:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            if out.suffix.lower() == '.csv':
+                resampled.to_csv(out)
+            else:
+                resampled.to_parquet(out)
+
+        payload = {
+            'source': str(path),
+            'source_rows': len(raw_df),
+            'target_timeframe': target_tf.value,
+            'out': str(out) if out is not None else None,
+            **_dataframe_metadata(resampled),
+        }
+        if json_output:
+            _emit_json(payload)
+            return
+        Console().print(
+            f'Resampled {len(raw_df)} -> {len(resampled)} bars at {target_tf.value}'
+            + (f' (saved to {out})' if out else '')
+        )
+    except (QuantEvalError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+@data_app.command('inspect')
+def data_inspect(
+    cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
+    provider: str | None = typer.Option(None, '--provider', help='Filter by provider.'),
+    symbol: str | None = typer.Option(None, '--symbol', help='Filter by symbol.'),
+    tf: str | None = typer.Option(None, '--tf', '--timeframe', help='Filter by timeframe.'),
+    file: Path | None = typer.Option(None, '--file', help='Inspect a single local OHLCV file.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Inspect cached datasets in the Parquet store or a single local OHLCV file."""
+    try:
+        if file is not None:
+            df = load_ohlcv_file(file)
+            payload = {'file': str(file), **_dataframe_metadata(df)}
+            if json_output:
+                _emit_json(payload)
+                return
+            Console().print(
+                f'{file}: {payload["rows"]} rows ({payload["inferred_timeframe"]}) '
+                f'[{payload["start"]} -> {payload["end"]}]'
+            )
+            return
+
+        catalog = DataCatalog(cache_dir=cache_dir)
+        entries = catalog.inspect_cache(provider=provider, symbol=symbol, timeframe=tf)
+        payload = {'cache_dir': str(cache_dir), 'count': len(entries), 'entries': entries}
+        if json_output:
+            _emit_json(payload)
+            return
+
+        console = Console()
+        if not entries:
+            console.print(f'No cached datasets found in {cache_dir}')
+            return
+        table = Table(title='Cached Datasets')
+        for col in ('Provider', 'Symbol', 'TF', 'Rows', 'Start', 'End'):
+            table.add_column(col)
+        for e in entries:
+            table.add_row(
+                str(e.get('provider', '')),
+                str(e.get('symbol', '')),
+                str(e.get('timeframe', '')),
+                str(e.get('rows', '')),
+                str(e.get('start', '')),
+                str(e.get('end', '')),
+            )
+        console.print(table)
+    except (QuantEvalError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+# ---------------------------------------------------------------------------
+# schema subcommand
+# ---------------------------------------------------------------------------
+
+
+@schema_app.command('export')
+def schema_export(
+    out: Path | None = typer.Option(None, '--out', '-o', help='Optional directory to write files.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Export JSON Schemas for IndicatorSpec, StrategySpec, and execution/option configs."""
+    schemas = export_json_schemas(out)
+    if out is None:
+        _emit_json(schemas)
+        return
+    written = {name: str(out / f'{name}.schema.json') for name in schemas}
+    if json_output:
+        _emit_json({'output_dir': str(out), 'schemas': written})
+        return
+    Console().print(f'Exported {len(written)} JSON schemas to {out}')
+
+
+# ---------------------------------------------------------------------------
+# validate command
+# ---------------------------------------------------------------------------
+
+
+@app.command('validate')
+def validate_spec(
+    spec_path: Path = typer.Argument(..., help='Path to IndicatorSpec or StrategySpec YAML/JSON.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Validate an IndicatorSpec or StrategySpec and report its schema hash, params, and MTFs."""
+    try:
+        spec = _load_any_spec(spec_path)
+    except (QuantEvalError, ValidationError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output, extra={'valid': False, 'path': str(spec_path)})
+        return
+
+    if isinstance(spec, StrategySpec):
+        payload: dict[str, Any] = {
+            'valid': True,
+            'kind': spec.kind,
+            'name': spec.name,
+            'path': str(spec_path),
+            'schema_hash': spec.content_hash(),
+            'timeframe': spec.timeframe.value,
+            'symbols': list(spec.symbols),
+            'params': spec.default_params(),
+            'mtf_timeframes': [t.value for t in spec.referenced_timeframes()],
+            'has_escape_hatch': spec.escape_hatch is not None,
+        }
+    else:
+        payload = {
+            'valid': True,
+            'kind': spec.kind,
+            'name': spec.name,
+            'path': str(spec_path),
+            'schema_hash': spec.content_hash(),
+            'overlay': spec.overlay,
+            'params': spec.default_params(),
+            'outputs': list(spec.outputs.keys()),
+            'mtf_timeframes': [],
+            'has_escape_hatch': spec.escape_hatch is not None,
+        }
+
+    if json_output:
+        _emit_json(payload)
+        return
+
+    Console().print(
+        f'VALID {payload["kind"]}: {payload["name"]} '
+        f'(hash={payload["schema_hash"]}, params={list(payload["params"])}, '
+        f'mtf={payload["mtf_timeframes"]})'
+    )
+
+
+# ---------------------------------------------------------------------------
+# backtest command
+# ---------------------------------------------------------------------------
+
+
+@app.command('backtest')
+def backtest(
+    spec_path: Path = typer.Argument(..., help='Path to StrategySpec YAML/JSON file.'),
+    symbol: str | None = typer.Option(None, '--symbol', help='Ticker symbol (default from spec).'),
+    tf: str | None = typer.Option(None, '--tf', '--timeframe', help='Override bar timeframe.'),
+    backend: str = typer.Option('fast', '--backend', help='Execution backend: fast or pynecore.'),
+    data: Path | None = typer.Option(None, '--data', help='Local OHLCV Parquet/CSV path.'),
+    provider: str = typer.Option('yfinance', '--provider', help='Data provider (yfinance|alpaca).'),
+    cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
+    start: str | None = typer.Option(None, '--start', help='Start date/timestamp.'),
+    end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
+    initial_capital: float = typer.Option(100_000.0, '--initial-capital', help='Starting capital.'),
+    options: bool = typer.Option(
+        False, '--options/--no-options', help='Run Black-Scholes overlay.'
+    ),
+    option_delta: float = typer.Option(0.60, '--option-delta', help='Target option abs(delta).'),
+    option_dte: int = typer.Option(14, '--option-dte', help='Target option DTE in calendar days.'),
+    option_risk_pct: float = typer.Option(
+        0.05, '--option-risk-pct', help='Max equity fraction risked per option trade.'
+    ),
+    ledger: Path | None = typer.Option(None, '--ledger', help='Optional ledger dir to log run.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Run a single strategy backtest on FastBacktestEngine or PyneCoreBackend."""
+    try:
+        spec = _load_strategy_spec(spec_path)
+        sym = (symbol or (spec.symbols[0] if spec.symbols else 'QQQ')).strip().upper()
+        timeframe = Timeframe.parse(tf) if tf is not None else spec.timeframe
+        df = _load_bars(
+            symbol=sym,
+            timeframe=timeframe,
+            data_path=data,
+            provider=provider,
+            cache_dir=cache_dir,
+            start=start,
+            end=end,
+            rth_only=spec.session.rth_only,
+        )
+        engine = _make_engine(backend)
+        exec_cfg = ExecutionConfig(
+            initial_capital=initial_capital,
+            costs=spec.costs,
+            session=spec.session,
+            risk=spec.risk,
+        )
+        result = engine.run(spec, df, symbol=sym, timeframe=timeframe, execution=exec_cfg)
+
+        opt_result: OptionOverlayResult | None = None
+        if options:
+            opt_cfg = OptionOverlayConfig(
+                target_delta=option_delta,
+                dte=option_dte,
+                max_risk_pct=option_risk_pct,
+            )
+            opt_result = BlackScholesOptionOverlay().simulate(result, config=opt_cfg)
+
+        ledger_run_id: str | None = None
+        if ledger is not None:
+            exp_ledger = ExperimentLedger(ledger)
+            entry = LedgerEntry(
+                strategy_name=spec.name,
+                spec_hash=spec.content_hash(),
+                symbol=sym,
+                timeframe=timeframe.value,
+                stage='backtest',
+                verdict='RECORDED',
+                params=spec.default_params(),
+                is_summary=result.summary.model_dump(mode='json'),
+                option_summary=(
+                    opt_result.option_summary.model_dump(mode='json')
+                    if opt_result is not None
+                    else None
+                ),
+                spec_yaml=spec.to_yaml(),
+            )
+            ledger_run_id = exp_ledger.record(entry).run_id
+
+        payload = result.to_report_dict()
+        if opt_result is not None:
+            payload['option_overlay'] = opt_result.to_report_dict()
+        if ledger_run_id is not None:
+            payload['ledger_run_id'] = ledger_run_id
+
+        if json_output:
+            _emit_json(payload)
+            return
+
+        console = Console()
+        s = result.summary
+        table = Table(title=f'Backtest: {spec.name} ({sym} {timeframe.value} | {result.backend})')
+        table.add_column('Metric')
+        table.add_column('Value', justify='right')
+        table.add_row('Total Return', f'{s.total_return * 100:+.2f}%')
+        table.add_row('CAGR', f'{s.cagr * 100:+.2f}%')
+        table.add_row('Sharpe Ratio', f'{s.sharpe_ratio:.2f}')
+        table.add_row('Max Drawdown', f'{s.max_drawdown * 100:.2f}%')
+        table.add_row('Profit Factor', f'{s.profit_factor:.2f}')
+        table.add_row('Win Rate', f'{s.win_rate * 100:.1f}%')
+        table.add_row('Trades', f'{s.num_trades} (L:{s.long_trades} / S:{s.short_trades})')
+        if opt_result is not None:
+            os_ = opt_result.option_summary
+            table.add_row('Option Total Return', f'{os_.total_return * 100:+.2f}%')
+            table.add_row('Option Sharpe', f'{os_.sharpe_ratio:.2f}')
+            table.add_row('Option Trades', str(os_.num_trades))
+        console.print(table)
+    except (QuantEvalError, ValidationError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+# ---------------------------------------------------------------------------
+# evaluate command
+# ---------------------------------------------------------------------------
+
+
+@app.command('evaluate')
+def evaluate(
+    spec_path: Path = typer.Argument(..., help='Path to StrategySpec YAML/JSON file.'),
+    symbol: str | None = typer.Option(None, '--symbol', help='Primary symbol (default from spec).'),
+    sibling: str | None = typer.Option(
+        None, '--sibling', help='Sibling transfer symbol (e.g. SPY).'
+    ),
+    tf: str | None = typer.Option(None, '--tf', '--timeframe', help='Override bar timeframe.'),
+    preset: str = typer.Option('intraday', '--preset', help='Gate preset: intraday|swing|strict.'),
+    data: Path | None = typer.Option(None, '--data', help='Primary OHLCV Parquet/CSV path.'),
+    sibling_data: Path | None = typer.Option(
+        None, '--sibling-data', help='Sibling OHLCV Parquet/CSV path.'
+    ),
+    provider: str = typer.Option('yfinance', '--provider', help='Data provider (yfinance|alpaca).'),
+    cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
+    start: str | None = typer.Option(None, '--start', help='Start date/timestamp.'),
+    end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
+    parity: bool = typer.Option(
+        False, '--parity/--no-parity', help='Verify Fast vs PyneCore parity in Stage 2.'
+    ),
+    options: bool = typer.Option(False, '--options/--no-options', help='Include option overlay.'),
+    option_delta: float = typer.Option(0.60, '--option-delta', help='Target option abs(delta).'),
+    option_dte: int = typer.Option(14, '--option-dte', help='Target option DTE in calendar days.'),
+    option_risk_pct: float = typer.Option(
+        0.05, '--option-risk-pct', help='Max equity fraction risked per option trade.'
+    ),
+    unlock_holdout: bool = typer.Option(
+        True, '--unlock-holdout/--no-holdout', help='Evaluate Stage 3 sealed holdout.'
+    ),
+    hypothesis: str = typer.Option(
+        '', '--hypothesis', help='Research hypothesis logged to ledger.'
+    ),
+    parent_id: str | None = typer.Option(None, '--parent-id', help='Parent ledger run_id.'),
+    ledger: Path = typer.Option(Path('runs/ledger'), '--ledger', help='Experiment ledger dir.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Run the 3-stage anti-overfitting promotion gate pipeline and record to the ledger."""
+    try:
+        spec = _load_strategy_spec(spec_path)
+        sym = (symbol or (spec.symbols[0] if spec.symbols else 'QQQ')).strip().upper()
+        timeframe = Timeframe.parse(tf) if tf is not None else spec.timeframe
+        gate_cfg = GateConfig.preset(preset.strip().lower())  # type: ignore[arg-type]
+        if parity:
+            gate_cfg = gate_cfg.model_copy(update={'require_parity': True})
+
+        primary_df = _load_bars(
+            symbol=sym,
+            timeframe=timeframe,
+            data_path=data,
+            provider=provider,
+            cache_dir=cache_dir,
+            start=start,
+            end=end,
+            rth_only=spec.session.rth_only,
+        )
+
+        sib_sym = (sibling or ('SPY' if sym != 'SPY' else 'QQQ')).strip().upper()
+        sib_df: pd.DataFrame | None = None
+        if sibling_data is not None:
+            sib_df = _load_bars(
+                symbol=sib_sym,
+                timeframe=timeframe,
+                data_path=sibling_data,
+                provider=provider,
+                cache_dir=cache_dir,
+                start=start,
+                end=end,
+                rth_only=spec.session.rth_only,
+            )
+        elif data is None and sibling is not None and sib_sym != sym:
+            sib_df = _load_bars(
+                symbol=sib_sym,
+                timeframe=timeframe,
+                data_path=None,
+                provider=provider,
+                cache_dir=cache_dir,
+                start=start,
+                end=end,
+                rth_only=spec.session.rth_only,
+            )
+
+        exp_ledger = ExperimentLedger(ledger)
+        parity_verifier = (
+            TradingViewParityChecker() if (parity or gate_cfg.require_parity) else None
+        )
+        option_model = (
+            _ConfiguredOptionOverlay(
+                OptionOverlayConfig(
+                    target_delta=option_delta,
+                    dte=option_dte,
+                    max_risk_pct=option_risk_pct,
+                )
+            )
+            if options
+            else None
+        )
+
+        pipeline = PromotionPipeline(
+            FastBacktestEngine(),
+            ledger=exp_ledger,
+            parity_verifier=parity_verifier,
+            option_model=option_model,
+            config=gate_cfg,
+        )
+        report = pipeline.evaluate(
+            spec,
+            primary_df,
+            symbol=sym,
+            sibling_data=sib_df,
+            sibling_symbol=sib_sym,
+            timeframe=timeframe,
+            hypothesis=hypothesis,
+            parent_id=parent_id,
+            unlock_holdout=unlock_holdout,
+            include_options=options,
+        )
+        payload = report.model_dump(mode='json')
+        if json_output:
+            _emit_json(payload)
+            return
+
+        console = Console()
+        console.print(
+            f'Evaluation [{report.verdict}] {spec.name} ({sym} {timeframe.value}) '
+            f'run_id={report.ledger_run_id}'
+        )
+        table = Table(title='Promotion Stages')
+        table.add_column('Stage')
+        table.add_column('Passed')
+        table.add_column('Failures')
+        for sr in report.stage_results:
+            table.add_row(sr.stage, 'PASS' if sr.passed else 'FAIL', '; '.join(sr.failure_reasons))
+        console.print(table)
+    except (QuantEvalError, ValidationError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+# ---------------------------------------------------------------------------
+# search command
+# ---------------------------------------------------------------------------
+
+
+@app.command('search')
+def search(
+    spec_path: Path = typer.Argument(..., help='Seed StrategySpec YAML/JSON file.'),
+    mode: str = typer.Option('mutate', '--mode', help='Search mode: mutate, grid, or random.'),
+    budget: int = typer.Option(12, '--budget', help='Maximum candidate evaluations.'),
+    generations: int = typer.Option(2, '--generations', help='Generations for mutate mode.'),
+    elite_k: int = typer.Option(3, '--elite-k', help='Elites retained per generation.'),
+    metric: str = typer.Option('sharpe_ratio', '--metric', help='PerformanceSummary metric.'),
+    symbol: str | None = typer.Option(None, '--symbol', help='Ticker symbol (default from spec).'),
+    tf: str | None = typer.Option(None, '--tf', '--timeframe', help='Override bar timeframe.'),
+    data: Path | None = typer.Option(None, '--data', help='Local OHLCV Parquet/CSV path.'),
+    provider: str = typer.Option('yfinance', '--provider', help='Data provider (yfinance|alpaca).'),
+    cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
+    start: str | None = typer.Option(None, '--start', help='Start date/timestamp.'),
+    end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
+    ledger: Path = typer.Option(Path('runs/ledger'), '--ledger', help='Experiment ledger dir.'),
+    out_best: Path | None = typer.Option(None, '--out-best', help='Write best spec YAML/JSON.'),
+    seed: int = typer.Option(42, '--seed', help='Deterministic random seed.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Run evolutionary AST mutation search or parameter grid/random search."""
+    try:
+        spec = _load_strategy_spec(spec_path)
+        sym = (symbol or (spec.symbols[0] if spec.symbols else 'QQQ')).strip().upper()
+        timeframe = Timeframe.parse(tf) if tf is not None else spec.timeframe
+        df = _load_bars(
+            symbol=sym,
+            timeframe=timeframe,
+            data_path=data,
+            provider=provider,
+            cache_dir=cache_dir,
+            start=start,
+            end=end,
+            rth_only=spec.session.rth_only,
+        )
+        exp_ledger = ExperimentLedger(ledger)
+        search_engine = SearchEngine(FastBacktestEngine(), ledger=exp_ledger)
+
+        search_mode = mode.strip().lower()
+        if search_mode == 'mutate':
+            candidates = search_engine.mutate_search(
+                spec,
+                df,
+                budget=budget,
+                generations=generations,
+                elite_k=elite_k,
+                metric=metric,
+                symbol=sym,
+                timeframe=timeframe,
+                seed=seed,
+            )
+        elif search_mode in {'grid', 'random'}:
+            candidates = search_engine.param_search(
+                spec,
+                df,
+                mode=search_mode,  # type: ignore[arg-type]
+                budget=budget,
+                metric=metric,
+                symbol=sym,
+                timeframe=timeframe,
+                seed=seed,
+            )
+        else:
+            raise QuantEvalError(
+                f"Unsupported search mode '{mode}'. Expected 'mutate', 'grid', or 'random'."
+            )
+
+        if out_best is not None and candidates:
+            candidates[0].spec.save(out_best)
+
+        serialized = [
+            {
+                'run_id': c.run_id,
+                'strategy_name': c.spec.name,
+                'spec_hash': c.spec.content_hash(),
+                'score': c.score,
+                'mutation_op': c.mutation_op,
+                'description': c.description,
+                'parent_hash': c.parent_hash,
+                'params': c.params,
+                'summary': c.summary.model_dump(mode='json'),
+            }
+            for c in candidates
+        ]
+        payload = {
+            'mode': search_mode,
+            'metric': metric,
+            'symbol': sym,
+            'timeframe': timeframe.value,
+            'budget': budget,
+            'seed': seed,
+            'count': len(serialized),
+            'out_best': str(out_best) if (out_best is not None and candidates) else None,
+            'best': serialized[0] if serialized else None,
+            'candidates': serialized,
+        }
+        if json_output:
+            _emit_json(payload)
+            return
+
+        console = Console()
+        table = Table(title=f'Search ({search_mode}) — Top Candidates by {metric}')
+        table.add_column('Rank', justify='right')
+        table.add_column('Run ID')
+        table.add_column('Op')
+        table.add_column(metric, justify='right')
+        table.add_column('Trades', justify='right')
+        table.add_column('Description')
+        for idx, c in enumerate(candidates[:10], start=1):
+            table.add_row(
+                str(idx),
+                str(c.run_id or ''),
+                str(c.mutation_op or ''),
+                f'{c.score:.4f}' if math.isfinite(c.score) else 'N/A',
+                str(c.summary.num_trades),
+                c.description,
+            )
+        console.print(table)
+    except (QuantEvalError, ValidationError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+# ---------------------------------------------------------------------------
+# pine subcommands
+# ---------------------------------------------------------------------------
+
+
+@pine_app.command('compile')
+def pine_compile(
+    spec_path: Path = typer.Argument(..., help='Path to IndicatorSpec or StrategySpec YAML/JSON.'),
+    mode: str = typer.Option(
+        'strategy', '--mode', help='Pine output mode for StrategySpec: strategy or indicator.'
+    ),
+    target: str = typer.Option('pine', '--target', help='Compilation target: pine or pyne.'),
+    out: Path | None = typer.Option(None, '--out', '-o', help='Optional output script path.'),
+    validate: bool = typer.Option(
+        True, '--validate/--no-validate', help='Validate generated script.'
+    ),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Compile an IndicatorSpec or StrategySpec to TradingView Pine Script v6 or @pyne Python."""
+    try:
+        spec = _load_any_spec(spec_path)
+        target_key = target.strip().lower()
+        if target_key == 'pine':
+            compiler = PineV6Compiler()
+            code = (
+                compiler.compile_indicator(spec)
+                if isinstance(spec, IndicatorSpec)
+                else compiler.compile_strategy(spec, mode=mode)
+            )
+        elif target_key == 'pyne':
+            pyne_compiler = PyneCoreCompiler()
+            code = (
+                pyne_compiler.compile_indicator(spec)
+                if isinstance(spec, IndicatorSpec)
+                else pyne_compiler.compile_strategy(spec, mode='strategy')
+            )
+        else:
+            raise QuantEvalError(f"Unsupported target '{target}'. Expected 'pine' or 'pyne'.")
+
+        validation: PineValidationResult | None = None
+        if validate:
+            if target_key == 'pine':
+                validation = PineV6Validator.validate(code)
+            else:
+                errors: list[str] = []
+                if '@pyne' not in code:
+                    errors.append('Missing @pyne marker')
+                try:
+                    compile(code, '<pyne>', 'exec')
+                except SyntaxError as exc:
+                    errors.append(f'Python syntax error: {exc}')
+                validation = PineValidationResult(valid=len(errors) == 0, errors=errors)
+
+        if out is not None:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(code, encoding='utf-8')
+
+        payload = {
+            'spec_name': spec.name,
+            'kind': spec.kind,
+            'target': target_key,
+            'mode': mode if isinstance(spec, StrategySpec) else 'indicator',
+            'out': str(out) if out is not None else None,
+            'validation': validation.model_dump(mode='json') if validation is not None else None,
+            'code': code,
+        }
+
+        if validation is not None and not validation.valid:
+            if json_output:
+                _emit_json(payload)
+            else:
+                typer.echo('Validation failed:\n' + '\n'.join(validation.errors), err=True)
+            raise typer.Exit(code=1)
+
+        if json_output:
+            _emit_json(payload)
+            return
+
+        if out is not None:
+            Console().print(f'Compiled {spec.name} ({target_key}) -> {out}')
+        else:
+            typer.echo(code, nl=False)
+    except (QuantEvalError, ValidationError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+@pine_app.command('verify-parity')
+def pine_verify_parity(
+    spec_path: Path = typer.Argument(..., help='Path to StrategySpec YAML/JSON file.'),
+    data: Path | None = typer.Option(None, '--data', help='Local OHLCV Parquet/CSV path.'),
+    tv_trades: Path | None = typer.Option(
+        None, '--tv-trades', help='TradingView Strategy Tester List of Trades CSV.'
+    ),
+    symbol: str | None = typer.Option(None, '--symbol', help='Ticker symbol (default from spec).'),
+    tf: str | None = typer.Option(None, '--tf', '--timeframe', help='Override bar timeframe.'),
+    provider: str = typer.Option('yfinance', '--provider', help='Data provider (yfinance|alpaca).'),
+    cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
+    start: str | None = typer.Option(None, '--start', help='Start date/timestamp.'),
+    end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
+    price_tol_bps: float = typer.Option(20.0, '--price-tol-bps', help='Max fill price diff (bps).'),
+    timing_tol_bars: int = typer.Option(1, '--timing-tol-bars', help='Max bar timing offset.'),
+    return_tol: float = typer.Option(0.05, '--return-tol', help='Max total return abs diff.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Verify FastBacktestEngine parity against PyneCoreBackend or TradingView CSV export."""
+    try:
+        spec = _load_strategy_spec(spec_path)
+        sym = (symbol or (spec.symbols[0] if spec.symbols else 'QQQ')).strip().upper()
+        timeframe = Timeframe.parse(tf) if tf is not None else spec.timeframe
+        df = _load_bars(
+            symbol=sym,
+            timeframe=timeframe,
+            data_path=data,
+            provider=provider,
+            cache_dir=cache_dir,
+            start=start,
+            end=end,
+            rth_only=spec.session.rth_only,
+        )
+        fast_result = FastBacktestEngine().run(spec, df, symbol=sym, timeframe=timeframe)
+        checker = TradingViewParityChecker()
+        if tv_trades is not None:
+            report = checker.verify_against_tradingview_csv(
+                fast_result,
+                tv_trades,
+                price_tol_bps=price_tol_bps,
+                timing_tol_bars=timing_tol_bars,
+                return_tol=return_tol,
+            )
+        else:
+            report = checker.verify_against_pynecore(
+                spec,
+                df,
+                fast_result,
+                symbol=sym,
+                timeframe=timeframe,
+                price_tol_bps=price_tol_bps,
+                timing_tol_bars=timing_tol_bars,
+                return_tol=return_tol,
+            )
+
+        payload = report.model_dump(mode='json')
+        if json_output:
+            _emit_json(payload)
+            return
+
+        status = 'PASS' if report.passed else 'FAIL'
+        Console().print(
+            f'Parity [{status}] {report.reference_name} vs {report.candidate_name}: '
+            f'matched={report.matched_trades}/{report.reference_trades}, '
+            f'max_price_diff={report.max_price_diff_bps:.2f} bps, '
+            f'return_diff={report.net_return_diff:.4f}'
+        )
+    except (QuantEvalError, ValidationError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+# ---------------------------------------------------------------------------
+# ledger subcommands
+# ---------------------------------------------------------------------------
+
+
+@ledger_app.command('list')
+def ledger_list(
+    ledger: Path = typer.Option(Path('runs/ledger'), '--ledger', help='Experiment ledger dir.'),
+    strategy: str | None = typer.Option(None, '--strategy', help='Filter by strategy_name.'),
+    stage: str | None = typer.Option(None, '--stage', help='Filter by stage.'),
+    verdict: str | None = typer.Option(None, '--verdict', help='Filter by verdict.'),
+    symbol: str | None = typer.Option(None, '--symbol', help='Filter by symbol.'),
+    tf: str | None = typer.Option(None, '--tf', '--timeframe', help='Filter by timeframe.'),
+    limit: int = typer.Option(50, '--limit', help='Maximum entries to return.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """List recorded experiments from the RSI ledger."""
+    try:
+        exp_ledger = ExperimentLedger(ledger)
+        entries = exp_ledger.list_entries(
+            strategy_name=strategy,
+            stage=stage,
+            verdict=verdict,
+            limit=limit,
+            symbol=symbol.strip().upper() if symbol else None,
+            timeframe=Timeframe.parse(tf) if tf else None,
+        )
+        items = [e.model_dump(mode='json') for e in entries]
+        if json_output:
+            _emit_json({'ledger': str(ledger), 'count': len(items), 'entries': items})
+            return
+
+        console = Console()
+        table = Table(title=f'Experiment Ledger ({len(entries)} entries)')
+        for col in ('Trial', 'Run ID', 'Strategy', 'Symbol', 'TF', 'Stage', 'Verdict'):
+            table.add_column(col)
+        for e in entries:
+            table.add_row(
+                str(e.trial_number),
+                e.run_id,
+                e.strategy_name,
+                e.symbol,
+                e.timeframe,
+                e.stage,
+                e.verdict,
+            )
+        console.print(table)
+    except (QuantEvalError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+@ledger_app.command('show')
+def ledger_show(
+    run_id: str = typer.Argument(..., help='Ledger run_id to inspect.'),
+    ledger: Path = typer.Option(Path('runs/ledger'), '--ledger', help='Experiment ledger dir.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Show full details of a single ledger entry."""
+    try:
+        exp_ledger = ExperimentLedger(ledger)
+        entry = exp_ledger.get(run_id)
+        if entry is None:
+            _fail(f"Run '{run_id}' not found in ledger {ledger}", json_output=json_output)
+            return
+        payload = entry.model_dump(mode='json')
+        if json_output:
+            _emit_json(payload)
+            return
+        Console().print_json(json.dumps(payload, default=str))
+    except (QuantEvalError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+@ledger_app.command('lineage')
+def ledger_lineage(
+    run_id: str = typer.Argument(..., help='Ledger run_id to trace ancestry.'),
+    ledger: Path = typer.Option(Path('runs/ledger'), '--ledger', help='Experiment ledger dir.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Show parent-to-child ancestry chain for a ledger run."""
+    try:
+        exp_ledger = ExperimentLedger(ledger)
+        chain = exp_ledger.lineage(run_id)
+        if not chain:
+            _fail(f"Run '{run_id}' not found in ledger {ledger}", json_output=json_output)
+            return
+        items = [e.model_dump(mode='json') for e in chain]
+        if json_output:
+            _emit_json({'run_id': run_id, 'depth': len(items), 'lineage': items})
+            return
+        console = Console()
+        for idx, e in enumerate(chain):
+            prefix = '  ' * idx + ('-> ' if idx > 0 else '')
+            console.print(
+                f'{prefix}{e.run_id} ({e.strategy_name} | {e.stage} | {e.verdict} | '
+                f'op={e.mutation_op})'
+            )
+    except (QuantEvalError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+@ledger_app.command('leaderboard')
+def ledger_leaderboard(
+    ledger: Path = typer.Option(Path('runs/ledger'), '--ledger', help='Experiment ledger dir.'),
+    metric: str = typer.Option('sharpe_ratio', '--metric', help='Ranking metric.'),
+    stage: str | None = typer.Option(None, '--stage', help='Optional stage filter.'),
+    limit: int = typer.Option(20, '--limit', help='Maximum entries.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Display top ledger runs ranked by a performance metric."""
+    try:
+        exp_ledger = ExperimentLedger(ledger)
+        entries = exp_ledger.leaderboard(metric=metric, stage=stage, limit=limit)
+        items = [e.model_dump(mode='json') for e in entries]
+        if json_output:
+            _emit_json({'metric': metric, 'stage': stage, 'count': len(items), 'entries': items})
+            return
+
+        console = Console()
+        table = Table(title=f'Leaderboard by {metric}')
+        for col in ('Rank', 'Run ID', 'Strategy', 'Stage', 'Verdict'):
+            table.add_column(col)
+        for rank, e in enumerate(entries, start=1):
+            table.add_row(str(rank), e.run_id, e.strategy_name, e.stage, e.verdict)
+        console.print(table)
+    except (QuantEvalError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+@ledger_app.command('diagnose')
+def ledger_diagnose(
+    run_id: str = typer.Argument(..., help='Ledger run_id to diagnose.'),
+    ledger: Path = typer.Option(Path('runs/ledger'), '--ledger', help='Experiment ledger dir.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Return structured failure diagnostics and suggested next mutations for a run."""
+    try:
+        exp_ledger = ExperimentLedger(ledger)
+        diag = exp_ledger.diagnose(run_id)
+        if json_output:
+            _emit_json(diag)
+            return
+
+        console = Console()
+        console.print(
+            f'Diagnosis for {diag["run_id"]} ({diag["strategy_name"]}): '
+            f'stage={diag["stage"]} verdict={diag["verdict"]}'
+        )
+        if diag['failure_reasons']:
+            console.print('Failures:')
+            for r in diag['failure_reasons']:
+                console.print(f'  - {r}')
+        if diag['suggested_mutations']:
+            console.print(f'Suggested mutations: {", ".join(diag["suggested_mutations"])}')
+        if diag['recommendations']:
+            console.print('Recommendations:')
+            for rec in diag['recommendations']:
+                console.print(f'  - {rec}')
+    except (QuantEvalError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+# ---------------------------------------------------------------------------
+# report command
+# ---------------------------------------------------------------------------
+
+
+@app.command('report')
+def report(
+    spec_path: Path = typer.Argument(..., help='Path to StrategySpec YAML/JSON file.'),
+    out: Path = typer.Option(..., '--out', '-o', help='Output HTML tearsheet path.'),
+    data: Path | None = typer.Option(None, '--data', help='Local OHLCV Parquet/CSV path.'),
+    symbol: str | None = typer.Option(None, '--symbol', help='Ticker symbol (default from spec).'),
+    tf: str | None = typer.Option(None, '--tf', '--timeframe', help='Override bar timeframe.'),
+    backend: str = typer.Option('fast', '--backend', help='Execution backend: fast or pynecore.'),
+    provider: str = typer.Option('yfinance', '--provider', help='Data provider (yfinance|alpaca).'),
+    cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
+    start: str | None = typer.Option(None, '--start', help='Start date/timestamp.'),
+    end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
+    options: bool = typer.Option(False, '--options/--no-options', help='Include option overlay.'),
+    option_delta: float = typer.Option(0.60, '--option-delta', help='Target option abs(delta).'),
+    option_dte: int = typer.Option(14, '--option-dte', help='Target option DTE in calendar days.'),
+    option_risk_pct: float = typer.Option(
+        0.05, '--option-risk-pct', help='Max equity fraction risked per option trade.'
+    ),
+    title: str | None = typer.Option(None, '--title', help='Custom HTML report title.'),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Run a backtest and save a self-contained HTML tearsheet report."""
+    try:
+        spec = _load_strategy_spec(spec_path)
+        sym = (symbol or (spec.symbols[0] if spec.symbols else 'QQQ')).strip().upper()
+        timeframe = Timeframe.parse(tf) if tf is not None else spec.timeframe
+        df = _load_bars(
+            symbol=sym,
+            timeframe=timeframe,
+            data_path=data,
+            provider=provider,
+            cache_dir=cache_dir,
+            start=start,
+            end=end,
+            rth_only=spec.session.rth_only,
+        )
+        engine = _make_engine(backend)
+        result = engine.run(spec, df, symbol=sym, timeframe=timeframe)
+
+        opt_result: OptionOverlayResult | None = None
+        if options:
+            opt_cfg = OptionOverlayConfig(
+                target_delta=option_delta,
+                dte=option_dte,
+                max_risk_pct=option_risk_pct,
+            )
+            opt_result = BlackScholesOptionOverlay().simulate(result, config=opt_cfg)
+
+        saved = save_html_report(result, out, option_result=opt_result, title=title)
+        payload: dict[str, Any] = {
+            'output_path': str(saved),
+            **result.to_report_dict(),
+        }
+        if opt_result is not None:
+            payload['option_overlay'] = opt_result.to_report_dict()
+
+        if json_output:
+            _emit_json(payload)
+            return
+        Console().print(f'Saved HTML report for {spec.name} ({sym} {timeframe.value}) to {saved}')
+    except (QuantEvalError, ValidationError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+def main() -> None:
+    """CLI entry point registered in pyproject.toml."""
+    app()

@@ -1,0 +1,195 @@
+schema_version: '2.0'
+kind: strategy
+name: qqq_5m_vwap_ema_mtf
+description: 5m QQQ/SPY VWAP + EMA crossover with causal 1h MTF trend filter, ATR SL/TP, and EOD flatten.
+symbols:
+  - QQQ
+  - SPY
+timeframe: 5m
+params:
+  fast_len:
+    type: int
+    default: 8
+    min: 3
+    max: 30
+    step: 1
+    description: Fast 5m EMA length
+  slow_len:
+    type: int
+    default: 21
+    min: 10
+    max: 80
+    step: 1
+    description: Slow 5m EMA length
+  htf_ema_len:
+    type: int
+    default: 10
+    min: 5
+    max: 50
+    step: 1
+    description: 1h higher-timeframe EMA regime length
+lets:
+  fast_ema:
+    kind: indicator
+    name: ema
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: fast_len
+  slow_ema:
+    kind: indicator
+    name: ema
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: slow_len
+  session_vwap:
+    kind: indicator
+    name: vwap
+    args:
+      source:
+        kind: series
+        field: hlc3
+  htf_bull:
+    kind: mtf
+    timeframe: 1h
+    expr:
+      kind: binary
+      op: '>'
+      left:
+        kind: series
+        field: close
+      right:
+        kind: indicator
+        name: ema
+        args:
+          source:
+            kind: series
+            field: close
+          length:
+            kind: param
+            name: htf_ema_len
+long_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: indicator
+      name: crossover
+      args:
+        a:
+          kind: ref
+          name: fast_ema
+        b:
+          kind: ref
+          name: slow_ema
+    right:
+      kind: binary
+      op: '>'
+      left:
+        kind: series
+        field: close
+      right:
+        kind: ref
+        name: session_vwap
+  right:
+    kind: ref
+    name: htf_bull
+long_exit:
+  kind: indicator
+  name: crossunder
+  args:
+    a:
+      kind: ref
+      name: fast_ema
+    b:
+      kind: ref
+      name: slow_ema
+short_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: indicator
+      name: crossunder
+      args:
+        a:
+          kind: ref
+          name: fast_ema
+        b:
+          kind: ref
+          name: slow_ema
+    right:
+      kind: binary
+      op: '<'
+      left:
+        kind: series
+        field: close
+      right:
+        kind: ref
+        name: session_vwap
+  right:
+    kind: unary
+    op: not
+    operand:
+      kind: ref
+      name: htf_bull
+short_exit:
+  kind: indicator
+  name: crossover
+  args:
+    a:
+      kind: ref
+      name: fast_ema
+    b:
+      kind: ref
+      name: slow_ema
+plots:
+  Fast EMA:
+    kind: ref
+    name: fast_ema
+  Slow EMA:
+    kind: ref
+    name: slow_ema
+  Session VWAP:
+    kind: ref
+    name: session_vwap
+risk:
+  stop_loss_atr_mult: 2.0
+  take_profit_atr_mult: 3.5
+  atr_length: 14
+  position_size_pct: 1.0
+  allow_short: true
+  reverse_on_opposite: true
+  intrabar_fill_policy: conservative
+session:
+  timezone: America/New_York
+  rth_only: true
+  rth_start: '09:30'
+  rth_end: '16:00'
+  entry_start: '09:35'
+  entry_end: '15:30'
+  flatten_eod: true
+  flatten_minutes_before_close: 5
+costs:
+  commission_per_share: 0.0
+  commission_bps: 0.0
+  slippage_bps: 1.0
+  min_commission: 0.0
+tags:
+  - intraday
+  - 5m
+  - mtf
+  - vwap
+  - ema
+  - qqq

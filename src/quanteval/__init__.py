@@ -1,64 +1,66 @@
-"""QuantEval public package surface.
+"""QuantEval v2.0 — US equities & options RSI research and TradingView Pine v6 toolkit."""
 
-Expose a minimal, stable API for most users. Keep surface area small to
-avoid importing heavy internals on package import.
-"""
+__version__ = '2.0.0'
 
-__version__ = '1.1.0'
-
-# Core
-from quanteval.core.strategy import Strategy
-from quanteval.core.backtester import Backtester, BacktestResults, MultiBacktestResults
-from quanteval.core.transaction import TransactionCost, HKTransactionCost
-from quanteval.core.sizer import (
-    PositionSizer,
-    AllInSizer,
-    FixedFractionSizer,
-    EqualWeightSizer,
-    VolatilityTargetSizer,
+from quanteval.data import DataCatalog
+from quanteval.dsl import IndicatorSpec, ParamSpec, StrategySpec
+from quanteval.engine import FastBacktestEngine
+from quanteval.options import BlackScholesOptionOverlay
+from quanteval.pine import (
+    PineV6Compiler,
+    PineV6Validator,
+    PyneCoreBackend,
+    PyneCoreCompiler,
+    TradingViewParityChecker,
 )
-
-# Data
-from quanteval.data.loader import DataLoader
-
-# Metrics
-from quanteval.metrics.performance import PerformanceMetrics
-
-# Factor base
-from quanteval.factors.base import Factor
-
-# Small set of utility helpers
-from quanteval.utils.helpers import (
-    calculate_returns,
-    calculate_cumulative_returns,
-    configure_chinese_font,
+from quanteval.reporting import generate_html_report, save_html_report
+from quanteval.rsi import ExperimentLedger, GateConfig, PromotionPipeline, SearchEngine
+from quanteval.types import (
+    BacktestResult,
+    CostConfig,
+    ExecutionConfig,
+    ExitReason,
+    OptionOverlayConfig,
+    OptionOverlayResult,
+    ParityReport,
+    PerformanceSummary,
+    RiskConfig,
+    SessionConfig,
+    Side,
+    Timeframe,
+    Trade,
 )
 
 __all__ = [
-    # Core
-    'Strategy',
-    'Backtester',
-    'BacktestResults',
-    'MultiBacktestResults',
-    # Transaction Costs
-    'TransactionCost',
-    'HKTransactionCost',
-    # Position Sizers
-    'PositionSizer',
-    'AllInSizer',
-    'FixedFractionSizer',
-    'EqualWeightSizer',
-    'VolatilityTargetSizer',
-    # Data
-    'DataLoader',
-    # Metrics
-    'PerformanceMetrics',
-    # Factors
-    'Factor',
-    # Utilities
-    'calculate_returns',
-    'align_series',
-    'calculate_cumulative_returns',
+    '__version__',
+    'BacktestResult',
+    'BlackScholesOptionOverlay',
+    'CostConfig',
+    'DataCatalog',
+    'ExecutionConfig',
+    'ExitReason',
+    'ExperimentLedger',
+    'FastBacktestEngine',
+    'GateConfig',
+    'IndicatorSpec',
+    'OptionOverlayConfig',
+    'OptionOverlayResult',
+    'ParamSpec',
+    'ParityReport',
+    'PerformanceSummary',
+    'PineV6Compiler',
+    'PineV6Validator',
+    'PromotionPipeline',
+    'PyneCoreBackend',
+    'PyneCoreCompiler',
+    'RiskConfig',
+    'SearchEngine',
+    'SessionConfig',
+    'Side',
+    'StrategySpec',
+    'Timeframe',
+    'Trade',
+    'TradingViewParityChecker',
+    'generate_html_report',
+    'save_html_report',
 ]
-
-configure_chinese_font()

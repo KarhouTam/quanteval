@@ -1,4 +1,4 @@
-# artifacts
+# Python & build artifacts
 __pycache__/
 *.py[cod]
 *.so
@@ -8,7 +8,6 @@ __pycache__/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
-.ipynb_checkpoints/
 .venv/
 venv/
 build/
@@ -17,11 +16,14 @@ site/
 htmlcov/
 *.egg-info/
 pip-wheel-metadata/
-data_cache/
-.sisyphus/
-.vscode/
-.idea/
 
-# agents
-AGENTS.md
-CLAUDE.md
+# Local data cache & experiment runs
+data_cache/
+runs/
+output/
+.vscode/
+
+# Agent scratch spaces
+agent_space/
+.claude
+.agents

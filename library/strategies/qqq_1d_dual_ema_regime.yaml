@@ -1,0 +1,160 @@
+schema_version: '2.0'
+kind: strategy
+name: qqq_1d_dual_ema_regime
+description: Daily QQQ/SPY dual EMA crossover filtered by a longer-term EMA trend regime with trailing stop.
+symbols:
+  - QQQ
+  - SPY
+timeframe: 1d
+params:
+  fast_len:
+    type: int
+    default: 8
+    min: 3
+    max: 30
+    step: 1
+    description: Fast daily EMA length
+  slow_len:
+    type: int
+    default: 21
+    min: 10
+    max: 100
+    step: 1
+    description: Slow daily EMA length
+  regime_len:
+    type: int
+    default: 50
+    min: 20
+    max: 200
+    step: 5
+    description: Long-term trend regime EMA length
+lets:
+  fast_ema:
+    kind: indicator
+    name: ema
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: fast_len
+  slow_ema:
+    kind: indicator
+    name: ema
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: slow_len
+  regime_ema:
+    kind: indicator
+    name: ema
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: regime_len
+long_entry:
+  kind: binary
+  op: and
+  left:
+    kind: indicator
+    name: crossover
+    args:
+      a:
+        kind: ref
+        name: fast_ema
+      b:
+        kind: ref
+        name: slow_ema
+  right:
+    kind: binary
+    op: '>'
+    left:
+      kind: series
+      field: close
+    right:
+      kind: ref
+      name: regime_ema
+long_exit:
+  kind: indicator
+  name: crossunder
+  args:
+    a:
+      kind: ref
+      name: fast_ema
+    b:
+      kind: ref
+      name: slow_ema
+short_entry:
+  kind: binary
+  op: and
+  left:
+    kind: indicator
+    name: crossunder
+    args:
+      a:
+        kind: ref
+        name: fast_ema
+      b:
+        kind: ref
+        name: slow_ema
+  right:
+    kind: binary
+    op: '<'
+    left:
+      kind: series
+      field: close
+    right:
+      kind: ref
+      name: regime_ema
+short_exit:
+  kind: indicator
+  name: crossover
+  args:
+    a:
+      kind: ref
+      name: fast_ema
+    b:
+      kind: ref
+      name: slow_ema
+plots:
+  Fast EMA:
+    kind: ref
+    name: fast_ema
+  Slow EMA:
+    kind: ref
+    name: slow_ema
+  Regime EMA:
+    kind: ref
+    name: regime_ema
+risk:
+  trailing_stop_pct: 0.08
+  position_size_pct: 1.0
+  allow_short: true
+  reverse_on_opposite: true
+  intrabar_fill_policy: conservative
+session:
+  timezone: America/New_York
+  rth_only: false
+  rth_start: '09:30'
+  rth_end: '16:00'
+  flatten_eod: false
+  flatten_minutes_before_close: 5
+costs:
+  commission_per_share: 0.0
+  commission_bps: 0.0
+  slippage_bps: 1.0
+  min_commission: 0.0
+tags:
+  - swing
+  - 1d
+  - ema
+  - regime
+  - trailing_stop
+  - qqq

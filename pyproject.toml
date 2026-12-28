@@ -4,46 +4,63 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quanteval"
-version = "1.1.0"
-description = "Quantitative strategy and factor evaluation toolkit for Chinese A-share and Hong Kong (HKEX) markets"
+version = "2.0.0"
+description = "Agent-friendly US equities & options quantitative research, RSI strategy composition, and TradingView Pine Script v6 toolkit"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 authors = [
   { name = "Karhou Tam" }
 ]
-keywords = ["quant", "finance", "backtesting", "trading", "a-share", "akshare", "hkex", "hong-kong"]
+keywords = [
+  "quant",
+  "finance",
+  "backtesting",
+  "trading",
+  "us-stocks",
+  "options",
+  "tradingview",
+  "pine-script",
+  "pynecore",
+  "qqq",
+  "spy",
+]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 4 - Beta",
   "Intended Audience :: Financial and Insurance Industry",
-  "Intended Audience :: Education",
+  "Intended Audience :: Developers",
+  "Topic :: Office/Business :: Financial :: Investment",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
-  "Topic :: Office/Business :: Financial :: Investment",
 ]
 dependencies = [
-  "akshare>=1.18.19",
-  "matplotlib>=3.10.0",
-  "numpy>=2.3.0",
-  "pandas>=3.0.0",
-  "plotly>=5.0.0",
-  "pyarrow>=23.0.0",
+  "numpy>=2.0.0",
+  "pandas>=2.2.0",
+  "pyarrow>=17.0.0",
+  "pydantic>=2.7.0",
+  "pynesys-pynecore>=6.18.0",
+  "PyYAML>=6.0.0",
+  "rich>=13.7.0",
   "scipy>=1.11.0",
-  "yfinance>=0.2.0",
+  "typer>=0.12.0",
+  "yfinance>=0.2.40",
 ]
 
 [project.optional-dependencies]
-dev = [
-  "build>=1.4.0",
-  "ipykernel>=6.29.0",
-  "jupyter>=1.1.0",
-  "nbval>=0.11.0",
-  "pytest>=9.0.0",
-  "ruff>=0.15.0",
-  "twine>=6.2.0",
+viz = [
+  "plotly>=5.0.0",
 ]
+dev = [
+  "build>=1.2.0",
+  "pytest>=8.0.0",
+  "ruff>=0.9.0",
+  "twine>=5.0.0",
+]
+
+[project.scripts]
+quanteval = "quanteval.cli.app:main"
 
 [project.urls]
 Homepage = "https://github.com/KarhouTam/quanteval"
@@ -65,10 +82,10 @@ addopts = "-ra"
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = ["src/quanteval.egg-info", "examples/*.ipynb", "script.ipynb"]
+extend-exclude = ["src/quanteval.egg-info"]
 
 [tool.ruff.lint]
-select = ["E9", "F"]
+select = ["E9", "F", "I"]
 
 [tool.ruff.format]
 quote-style = "single"

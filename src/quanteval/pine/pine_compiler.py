@@ -1,0 +1,1116 @@
+"""Deterministic DSL-to-TradingView Pine Script v6 compiler."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from quanteval.dsl.expr import (
+    BinaryExpr,
+    Expr,
+    IndicatorCallExpr,
+    LiteralExpr,
+    MTFExpr,
+    ParamRefExpr,
+    RefExpr,
+    SeriesExpr,
+    TernaryExpr,
+    UnaryExpr,
+    walk_expr,
+)
+from quanteval.dsl.registry import DEFAULT_REGISTRY, ComponentRegistry
+from quanteval.dsl.spec import IndicatorSpec, ParamSpec, StrategySpec
+from quanteval.exceptions import CompilationError
+from quanteval.types import CostConfig, RiskConfig, SessionConfig
+
+_PINE_RESERVED: frozenset[str] = frozenset(
+    {
+        'open',
+        'high',
+        'low',
+        'close',
+        'volume',
+        'hl2',
+        'hlc3',
+        'ohlc4',
+        'hlcc4',
+        'bar_index',
+        'time',
+        'hour',
+        'minute',
+        'second',
+        'year',
+        'month',
+        'dayofweek',
+        'na',
+        'nz',
+        'ta',
+        'math',
+        'str',
+        'strategy',
+        'indicator',
+        'library',
+        'input',
+        'plot',
+        'plotshape',
+        'alert',
+        'alertcondition',
+        'request',
+        'syminfo',
+        'timeframe',
+        'barmerge',
+        'barstate',
+        'color',
+        'shape',
+        'location',
+        'size',
+        'true',
+        'false',
+        'and',
+        'or',
+        'not',
+        'if',
+        'else',
+        'for',
+        'while',
+        'var',
+        'varip',
+        'int',
+        'float',
+        'bool',
+        'string',
+        'series',
+        'simple',
+        'const',
+        'in_rth',
+        'in_entry_window',
+        'is_eod_flatten',
+        'long_entry_cond',
+        'long_exit_cond',
+        'short_entry_cond',
+        'short_exit_cond',
+    }
+)
+
+_PINE_VERSION_RE = re.compile(r'^\s*//@version=(\d+)\s*$')
+
+
+def _sanitize_ident(name: str, prefix: str = 'v_') -> str:
+    cleaned = re.sub(r'[^A-Za-z0-9_]', '_', name).strip('_')
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = f'{prefix}{cleaned}'
+    if cleaned in _PINE_RESERVED:
+        cleaned = f'{prefix}{cleaned}'
+    return cleaned
+
+
+def _pine_str(text: str) -> str:
+    escaped = text.replace('\\', '\\\\').replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _pine_bool(value: bool) -> str:
+    return 'true' if value else 'false'
+
+
+def _hhmm_to_pine(hhmm: str) -> str:
+    parts = hhmm.strip().split(':')
+    if len(parts) != 2:
+        raise CompilationError(f"Invalid HH:MM session time '{hhmm}'")
+    return f'{int(parts[0]):02d}{int(parts[1]):02d}'
+
+
+def _hhmm_to_minutes(hhmm: str) -> int:
+    parts = hhmm.strip().split(':')
+    if len(parts) != 2:
+        raise CompilationError(f"Invalid HH:MM session time '{hhmm}'")
+    return int(parts[0]) * 60 + int(parts[1])
+
+
+def _emit_escape_hatch_pine(pine_code: str) -> str:
+    """Validate/normalize custom escape-hatch Pine v6 source."""
+    text = pine_code.strip()
+    if not text:
+        raise CompilationError('Escape-hatch pine_code is empty')
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        match = _PINE_VERSION_RE.match(stripped)
+        if match:
+            ver = int(match.group(1))
+            if ver != 6:
+                raise CompilationError(
+                    f'Escape-hatch pine_code declares //@version={ver}, expected //@version=6'
+                )
+            return text + '\n'
+        if not stripped.startswith('//'):
+            break
+    return f'//@version=6\n{text}\n'
+
+
+class _PineExprEmitter:
+    """Recursive AST-to-Pine-v6 expression emitter with statement hoisting."""
+
+    def __init__(
+        self,
+        *,
+        param_map: dict[str, str],
+        let_map: dict[str, str],
+        let_exprs: dict[str, Expr],
+        embedded_indicators: dict[str, IndicatorSpec],
+        indicator_fn_map: dict[str, tuple[str, list[str], list[str]]],
+        registry: ComponentRegistry | None,
+        helper_defs: list[str],
+        counter: list[int],
+        inline_refs: bool = False,
+        timezone: str = 'America/New_York',
+    ) -> None:
+        self.param_map = param_map
+        self.let_map = let_map
+        self.let_exprs = let_exprs
+        self.embedded_indicators = embedded_indicators
+        self.indicator_fn_map = indicator_fn_map
+        self.registry = registry
+        self.helper_defs = helper_defs
+        self.counter = counter
+        self.inline_refs = inline_refs
+        self.timezone = timezone
+
+    def _next_id(self) -> int:
+        idx = self.counter[0]
+        self.counter[0] += 1
+        return idx
+
+    def emit(self, expr: Expr, stmts: list[str]) -> str:
+        if isinstance(expr, LiteralExpr):
+            if isinstance(expr.value, bool):
+                return _pine_bool(expr.value)
+            return repr(expr.value)
+
+        if isinstance(expr, ParamRefExpr):
+            if expr.name not in self.param_map:
+                raise CompilationError(f"Unknown parameter '{expr.name}'")
+            return self.param_map[expr.name]
+
+        if isinstance(expr, RefExpr):
+            if self.inline_refs and expr.name in self.let_exprs:
+                return self.emit(self.let_exprs[expr.name], stmts)
+            if expr.name not in self.let_map:
+                raise CompilationError(f"Unknown let reference '{expr.name}'")
+            return self.let_map[expr.name]
+
+        if isinstance(expr, SeriesExpr):
+            return self._emit_series(expr.field)
+
+        if isinstance(expr, UnaryExpr):
+            operand = self.emit(expr.operand, stmts)
+            if expr.op == '-':
+                return f'(-({operand}))'
+            if expr.op == 'not':
+                return f'(not ({operand}))'
+            if expr.op == 'abs':
+                return f'math.abs({operand})'
+            if expr.op == 'log':
+                return f'math.log({operand})'
+            raise CompilationError(f"Unsupported unary operator '{expr.op}'")
+
+        if isinstance(expr, BinaryExpr):
+            left = self.emit(expr.left, stmts)
+            right = self.emit(expr.right, stmts)
+            return f'({left} {expr.op} {right})'
+
+        if isinstance(expr, TernaryExpr):
+            cond = self.emit(expr.cond, stmts)
+            t_val = self.emit(expr.if_true, stmts)
+            f_val = self.emit(expr.if_false, stmts)
+            return f'({cond} ? {t_val} : {f_val})'
+
+        if isinstance(expr, MTFExpr):
+            return self._emit_mtf(expr, stmts)
+
+        if isinstance(expr, IndicatorCallExpr):
+            return self._emit_indicator_call(expr, stmts)
+
+        raise CompilationError(f'Unsupported expression node: {type(expr).__name__}')
+
+    def _emit_arg(
+        self, args: dict[str, Any], key: str, default: str | None, stmts: list[str]
+    ) -> str:
+        if key not in args:
+            if default is None:
+                raise CompilationError(f"Missing required argument '{key}'")
+            return default
+        val = args[key]
+        if isinstance(val, bool):
+            return _pine_bool(val)
+        if isinstance(val, (int, float)):
+            return repr(val)
+        if isinstance(val, str):
+            return _pine_str(val)
+        return self.emit(val, stmts)
+
+    def _emit_series(self, field: str) -> str:
+        if field in {'open', 'high', 'low', 'close', 'volume', 'hl2', 'hlc3', 'ohlc4', 'bar_index'}:
+            return field
+        tz = _pine_str(self.timezone)
+        if field == 'session_minute':
+            return f'((hour(time, {tz}) - 9) * 60 + (minute(time, {tz}) - 30))'
+        if field == 'is_rth':
+            return f'(not na(time(timeframe.period, "0930-1600", {tz})))'
+        if field == 'is_first_bar':
+            return 'barstate.isfirst'
+        if field == 'is_last_bar':
+            return 'barstate.islast'
+        raise CompilationError(f"Unsupported series field '{field}'")
+
+    def _emit_mtf(self, expr: MTFExpr, stmts: list[str]) -> str:
+        tf_str = _pine_str(expr.timeframe.pine_timeframe)
+        inner_stmts: list[str] = []
+        sub_emitter = _PineExprEmitter(
+            param_map=self.param_map,
+            let_map=self.let_map,
+            let_exprs=self.let_exprs,
+            embedded_indicators=self.embedded_indicators,
+            indicator_fn_map=self.indicator_fn_map,
+            registry=self.registry,
+            helper_defs=self.helper_defs,
+            counter=self.counter,
+            inline_refs=True,
+            timezone=self.timezone,
+        )
+        inner_expr = sub_emitter.emit(expr.expr, inner_stmts)
+        if not inner_stmts:
+            wrapped = inner_expr if inner_expr.startswith('(') else f'({inner_expr})'
+            sec_expr = f'{wrapped}[1]'
+        else:
+            fn_id = self._next_id()
+            fn_name = f'_mtf_expr_{fn_id}'
+            fn_lines = [f'{fn_name}() =>']
+            for s in inner_stmts:
+                fn_lines.append(f'    {s}')
+            fn_lines.append(f'    {inner_expr}')
+            self.helper_defs.append('\n'.join(fn_lines))
+            sec_expr = f'{fn_name}()[1]'
+
+        tmp_id = self._next_id()
+        var_name = f'_mtf_{tmp_id}'
+        stmts.append(
+            f'{var_name} = request.security('
+            f'syminfo.tickerid, {tf_str}, {sec_expr}, '
+            f'barmerge.gaps_off, barmerge.lookahead_on)'
+        )
+        return var_name
+
+    def _emit_indicator_call(self, expr: IndicatorCallExpr, stmts: list[str]) -> str:
+        name = expr.name
+        args = expr.args
+        output = expr.output
+
+        # Embedded or registered library IndicatorSpec
+        if name in self.indicator_fn_map:
+            fn_name, param_order, output_names = self.indicator_fn_map[name]
+            ind_spec = self.embedded_indicators[name]
+            call_args = []
+            for p_name in param_order:
+                if p_name in args:
+                    call_args.append(self._emit_arg(args, p_name, None, stmts))
+                else:
+                    default_v = ind_spec.params[p_name].default
+                    call_args.append(
+                        _pine_bool(default_v) if isinstance(default_v, bool) else repr(default_v)
+                    )
+            call_str = f'{fn_name}({", ".join(call_args)})'
+            if len(output_names) == 1:
+                if output is not None and output != output_names[0]:
+                    raise CompilationError(
+                        f"Indicator '{name}' has no output '{output}' (available: {output_names})"
+                    )
+                return call_str
+            target_out = output or output_names[0]
+            if target_out not in output_names:
+                raise CompilationError(
+                    f"Indicator '{name}' has no output '{target_out}' (available: {output_names})"
+                )
+            tid = self._next_id()
+            out_vars = [f'_ind_{tid}_{_sanitize_ident(o, "o_")}' for o in output_names]
+            stmts.append(f'[{", ".join(out_vars)}] = {call_str}')
+            return out_vars[output_names.index(target_out)]
+
+        # Custom indicator with pine_template in registry
+        if self.registry is not None and self.registry.has_custom_indicator(name):
+            custom = self.registry.get_custom_indicator(name)
+            if custom.pine_template:
+                rendered_args = {k: self._emit_arg(args, k, None, stmts) for k in args}
+                try:
+                    return custom.pine_template.format(**rendered_args)
+                except KeyError as exc:
+                    raise CompilationError(
+                        f"Custom indicator '{name}' pine_template missing placeholder {exc}"
+                    ) from exc
+
+        # Built-in Pine-canonical ta.* primitives
+        if name in {'sma', 'ema', 'wma', 'rma', 'vwma', 'hma', 'roc', 'mom'}:
+            src = self._emit_arg(args, 'source', 'close', stmts)
+            length = self._emit_arg(args, 'length', None, stmts)
+            return f'ta.{name}({src}, {length})'
+
+        if name == 'rsi':
+            src = self._emit_arg(args, 'source', 'close', stmts)
+            length = self._emit_arg(args, 'length', '14', stmts)
+            return f'ta.rsi({src}, {length})'
+
+        if name == 'macd':
+            src = self._emit_arg(args, 'source', 'close', stmts)
+            fast = self._emit_arg(args, 'fast', '12', stmts)
+            slow = self._emit_arg(args, 'slow', '26', stmts)
+            sig = self._emit_arg(args, 'signal', '9', stmts)
+            tid = self._next_id()
+            v_m, v_s, v_h = f'_macd_{tid}', f'_macd_sig_{tid}', f'_macd_hist_{tid}'
+            stmts.append(f'[{v_m}, {v_s}, {v_h}] = ta.macd({src}, {fast}, {slow}, {sig})')
+            mapping = {'macd': v_m, 'signal': v_s, 'hist': v_h}
+            out_key = output or 'macd'
+            if out_key not in mapping:
+                raise CompilationError(f"Unknown macd output '{out_key}'")
+            return mapping[out_key]
+
+        if name == 'stoch':
+            k_len = self._emit_arg(args, 'k_length', '14', stmts)
+            d_len = self._emit_arg(args, 'd_length', '3', stmts)
+            smooth_k = self._emit_arg(args, 'smooth_k', '1', stmts)
+            tid = self._next_id()
+            vk, vd = f'_stoch_k_{tid}', f'_stoch_d_{tid}'
+            stmts.append(f'{vk} = ta.sma(ta.stoch(close, high, low, {k_len}), {smooth_k})')
+            stmts.append(f'{vd} = ta.sma({vk}, {d_len})')
+            out_key = output or 'k'
+            if out_key == 'k':
+                return vk
+            if out_key == 'd':
+                return vd
+            raise CompilationError(f"Unknown stoch output '{out_key}'")
+
+        if name == 'cci':
+            src = self._emit_arg(args, 'source', 'hlc3', stmts)
+            length = self._emit_arg(args, 'length', '20', stmts)
+            return f'ta.cci({src}, {length})'
+
+        if name == 'mfi':
+            src = self._emit_arg(args, 'source', 'hlc3', stmts)
+            length = self._emit_arg(args, 'length', '14', stmts)
+            return f'ta.mfi({src}, {length})'
+
+        if name == 'willr':
+            length = self._emit_arg(args, 'length', '14', stmts)
+            return f'ta.wpr({length})'
+
+        if name == 'tr':
+            return 'ta.tr(true)'
+
+        if name == 'atr':
+            length = self._emit_arg(args, 'length', '14', stmts)
+            return f'ta.atr({length})'
+
+        if name == 'stdev':
+            src = self._emit_arg(args, 'source', 'close', stmts)
+            length = self._emit_arg(args, 'length', '20', stmts)
+            return f'ta.stdev({src}, {length})'
+
+        if name == 'bbands':
+            src = self._emit_arg(args, 'source', 'close', stmts)
+            length = self._emit_arg(args, 'length', '20', stmts)
+            mult = self._emit_arg(args, 'mult', '2.0', stmts)
+            tid = self._next_id()
+            vb, vu, vl = f'_bb_basis_{tid}', f'_bb_upper_{tid}', f'_bb_lower_{tid}'
+            stmts.append(f'[{vb}, {vu}, {vl}] = ta.bb({src}, {length}, {mult})')
+            out_key = output or 'upper'
+            if out_key == 'basis':
+                return vb
+            if out_key == 'upper':
+                return vu
+            if out_key == 'lower':
+                return vl
+            if out_key == 'width':
+                return f'({vb} != 0.0 ? ({vu} - {vl}) / {vb} : na)'
+            if out_key == 'pct_b':
+                return f'(({vu} - {vl}) != 0.0 ? (({src}) - {vl}) / ({vu} - {vl}) : na)'
+            raise CompilationError(f"Unknown bbands output '{out_key}'")
+
+        if name == 'keltner':
+            length = self._emit_arg(args, 'length', '20', stmts)
+            mult = self._emit_arg(args, 'mult', '1.5', stmts)
+            atr_len = self._emit_arg(args, 'atr_length', '10', stmts)
+            tid = self._next_id()
+            vb, vr, vu, vl = (
+                f'_kc_basis_{tid}',
+                f'_kc_rng_{tid}',
+                f'_kc_upper_{tid}',
+                f'_kc_lower_{tid}',
+            )
+            stmts.append(f'{vb} = ta.ema(close, {length})')
+            stmts.append(f'{vr} = ta.atr({atr_len}) * {mult}')
+            stmts.append(f'{vu} = {vb} + {vr}')
+            stmts.append(f'{vl} = {vb} - {vr}')
+            mapping = {'basis': vb, 'upper': vu, 'lower': vl}
+            out_key = output or 'upper'
+            if out_key not in mapping:
+                raise CompilationError(f"Unknown keltner output '{out_key}'")
+            return mapping[out_key]
+
+        if name == 'donchian':
+            length = self._emit_arg(args, 'length', '20', stmts)
+            tid = self._next_id()
+            vu, vl, vm = f'_dc_upper_{tid}', f'_dc_lower_{tid}', f'_dc_mid_{tid}'
+            stmts.append(f'{vu} = ta.highest(high, {length})')
+            stmts.append(f'{vl} = ta.lowest(low, {length})')
+            stmts.append(f'{vm} = ({vu} + {vl}) * 0.5')
+            mapping = {'upper': vu, 'lower': vl, 'mid': vm}
+            out_key = output or 'upper'
+            if out_key not in mapping:
+                raise CompilationError(f"Unknown donchian output '{out_key}'")
+            return mapping[out_key]
+
+        if name == 'supertrend':
+            factor = self._emit_arg(args, 'factor', '3.0', stmts)
+            atr_len = self._emit_arg(args, 'atr_length', '10', stmts)
+            tid = self._next_id()
+            vv, vd = f'_st_val_{tid}', f'_st_dir_{tid}'
+            stmts.append(f'[{vv}, {vd}] = ta.supertrend({factor}, {atr_len})')
+            out_key = output or 'value'
+            if out_key == 'value':
+                return vv
+            if out_key == 'direction':
+                return vd
+            raise CompilationError(f"Unknown supertrend output '{out_key}'")
+
+        if name == 'adx':
+            length = self._emit_arg(args, 'length', '14', stmts)
+            tid = self._next_id()
+            vp, vm, va = f'_di_plus_{tid}', f'_di_minus_{tid}', f'_adx_{tid}'
+            stmts.append(f'[{vp}, {vm}, {va}] = ta.dmi({length}, {length})')
+            mapping = {'adx': va, 'plus_di': vp, 'minus_di': vm}
+            out_key = output or 'adx'
+            if out_key not in mapping:
+                raise CompilationError(f"Unknown adx output '{out_key}'")
+            return mapping[out_key]
+
+        if name == 'vwap':
+            src = self._emit_arg(args, 'source', 'hlc3', stmts)
+            return f'ta.vwap({src})'
+
+        if name == 'obv':
+            return 'ta.obv'
+
+        if name == 'rel_vol':
+            length = self._emit_arg(args, 'length', '20', stmts)
+            return f'(volume / ta.sma(volume, {length}))'
+
+        if name == 'highest':
+            src = self._emit_arg(args, 'source', 'high', stmts)
+            length = self._emit_arg(args, 'length', '20', stmts)
+            return f'ta.highest({src}, {length})'
+
+        if name == 'lowest':
+            src = self._emit_arg(args, 'source', 'low', stmts)
+            length = self._emit_arg(args, 'length', '20', stmts)
+            return f'ta.lowest({src}, {length})'
+
+        if name == 'change':
+            src = self._emit_arg(args, 'source', 'close', stmts)
+            length = self._emit_arg(args, 'length', '1', stmts)
+            return f'ta.change({src}, {length})'
+
+        if name == 'shift':
+            src = self._emit_arg(args, 'source', None, stmts)
+            periods = self._emit_arg(args, 'periods', '1', stmts)
+            if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', src):
+                return f'{src}[{periods}]'
+            tid = self._next_id()
+            sv = f'_shift_src_{tid}'
+            stmts.append(f'{sv} = {src}')
+            return f'{sv}[{periods}]'
+
+        if name in {'crossover', 'crossunder'}:
+            a = self._emit_arg(args, 'a', None, stmts)
+            b = self._emit_arg(args, 'b', None, stmts)
+            return f'ta.{name}({a}, {b})'
+
+        if name in {'rising', 'falling'}:
+            src = self._emit_arg(args, 'source', None, stmts)
+            length = self._emit_arg(args, 'length', '2', stmts)
+            return f'ta.{name}({src}, {length})'
+
+        if name == 'barssince':
+            cond = self._emit_arg(args, 'cond', None, stmts)
+            return f'ta.barssince({cond})'
+
+        if name == 'valuewhen':
+            cond = self._emit_arg(args, 'cond', None, stmts)
+            src = self._emit_arg(args, 'source', None, stmts)
+            occ = self._emit_arg(args, 'occurrence', '0', stmts)
+            return f'ta.valuewhen({cond}, {src}, {occ})'
+
+        if name == 'zscore':
+            src = self._emit_arg(args, 'source', 'close', stmts)
+            length = self._emit_arg(args, 'length', '20', stmts)
+            tid = self._next_id()
+            v_src, v_mean, v_std, v_z = (
+                f'_zs_src_{tid}',
+                f'_zs_mean_{tid}',
+                f'_zs_std_{tid}',
+                f'_zs_{tid}',
+            )
+            stmts.append(f'{v_src} = {src}')
+            stmts.append(f'{v_mean} = ta.sma({v_src}, {length})')
+            stmts.append(f'{v_std} = ta.stdev({v_src}, {length})')
+            stmts.append(f'{v_z} = {v_std} != 0.0 ? ({v_src} - {v_mean}) / {v_std} : 0.0')
+            return v_z
+
+        if name == 'percentile_rank':
+            src = self._emit_arg(args, 'source', 'close', stmts)
+            length = self._emit_arg(args, 'length', '20', stmts)
+            return f'ta.percentrank({src}, {length})'
+
+        if name == 'linreg':
+            src = self._emit_arg(args, 'source', 'close', stmts)
+            length = self._emit_arg(args, 'length', '20', stmts)
+            offset = self._emit_arg(args, 'offset', '0', stmts)
+            return f'ta.linreg({src}, {length}, {offset})'
+
+        raise CompilationError(f"Unsupported indicator '{name}' for Pine Script v6 compilation")
+
+
+def _emit_param_input(var_name: str, param_name: str, spec: ParamSpec) -> str:
+    title = _pine_str(param_name)
+    kwargs: list[str] = [f'title={title}']
+    if spec.type == 'bool':
+        if spec.description:
+            kwargs.append(f'tooltip={_pine_str(spec.description)}')
+        return f'{var_name} = input.bool({_pine_bool(bool(spec.default))}, {", ".join(kwargs)})'
+    fn = 'input.int' if spec.type == 'int' else 'input.float'
+    if spec.min is not None:
+        min_v = int(spec.min) if spec.type == 'int' else spec.min
+        kwargs.append(f'minval={min_v!r}')
+    if spec.max is not None:
+        max_v = int(spec.max) if spec.type == 'int' else spec.max
+        kwargs.append(f'maxval={max_v!r}')
+    if spec.step is not None:
+        step_v = int(spec.step) if spec.type == 'int' else spec.step
+        kwargs.append(f'step={step_v!r}')
+    if spec.description:
+        kwargs.append(f'tooltip={_pine_str(spec.description)}')
+    return f'{var_name} = {fn}({spec.default!r}, {", ".join(kwargs)})'
+
+
+def _emit_commission_kwargs(costs: CostConfig) -> list[str]:
+    kwargs: list[str] = []
+    if costs.commission_per_share > 0.0:
+        kwargs.append('commission_type=strategy.commission.cash_per_contract')
+        kwargs.append(f'commission_value={costs.commission_per_share!r}')
+    elif costs.commission_bps > 0.0:
+        kwargs.append('commission_type=strategy.commission.percent')
+        kwargs.append(f'commission_value={costs.commission_bps / 100.0!r}')
+    else:
+        kwargs.append('commission_type=strategy.commission.percent')
+        kwargs.append('commission_value=0.0')
+    kwargs.append(f'slippage={int(round(costs.slippage_bps))}')
+    return kwargs
+
+
+def _emit_session_lines(session: SessionConfig, is_intraday: bool) -> list[str]:
+    lines: list[str] = []
+    tz = _pine_str(session.timezone)
+    if session.rth_only and is_intraday:
+        rth_range = f'{_hhmm_to_pine(session.rth_start)}-{_hhmm_to_pine(session.rth_end)}'
+        lines.append(f'in_rth = not na(time(timeframe.period, {_pine_str(rth_range)}, {tz}))')
+    else:
+        lines.append('in_rth = true')
+
+    if is_intraday and (session.entry_start or session.entry_end):
+        start_s = _hhmm_to_pine(session.entry_start or session.rth_start)
+        end_s = _hhmm_to_pine(session.entry_end or session.rth_end)
+        lines.append(
+            f'in_entry_window = in_rth and '
+            f'not na(time(timeframe.period, {_pine_str(f"{start_s}-{end_s}")}, {tz}))'
+        )
+    else:
+        lines.append('in_entry_window = in_rth')
+
+    if session.flatten_eod and is_intraday:
+        cutoff = _hhmm_to_minutes(session.rth_end) - session.flatten_minutes_before_close
+        lines.append(f'_et_mins = hour(time, {tz}) * 60 + minute(time, {tz})')
+        lines.append(f'is_eod_flatten = _et_mins >= {cutoff}')
+    else:
+        lines.append('is_eod_flatten = false')
+    return lines
+
+
+def _emit_risk_exit_lines(risk: RiskConfig) -> list[str]:
+    has_risk = any(
+        v is not None
+        for v in (
+            risk.stop_loss_pct,
+            risk.take_profit_pct,
+            risk.trailing_stop_pct,
+            risk.stop_loss_atr_mult,
+            risk.take_profit_atr_mult,
+            risk.trailing_stop_atr_mult,
+        )
+    )
+    if not has_risk:
+        return []
+
+    lines: list[str] = []
+    uses_atr = any(
+        v is not None
+        for v in (
+            risk.stop_loss_atr_mult,
+            risk.take_profit_atr_mult,
+            risk.trailing_stop_atr_mult,
+        )
+    )
+    if uses_atr:
+        lines.append(f'_risk_atr = ta.atr({risk.atr_length})')
+        lines.append('var float _entry_atr = na')
+        lines.append(
+            'if strategy.position_size != strategy.position_size[1] and strategy.position_size != 0'
+        )
+        lines.append('    _entry_atr := nz(_risk_atr[1], _risk_atr)')
+
+    # Long exits
+    long_args: list[str] = ['"Long Exit"', 'from_entry="Long"']
+    if risk.stop_loss_pct is not None:
+        long_args.append(f'stop=strategy.position_avg_price * {1.0 - risk.stop_loss_pct!r}')
+    elif risk.stop_loss_atr_mult is not None:
+        long_args.append(
+            f'stop=strategy.position_avg_price - _entry_atr * {risk.stop_loss_atr_mult!r}'
+        )
+    if risk.take_profit_pct is not None:
+        long_args.append(f'limit=strategy.position_avg_price * {1.0 + risk.take_profit_pct!r}')
+    elif risk.take_profit_atr_mult is not None:
+        long_args.append(
+            f'limit=strategy.position_avg_price + _entry_atr * {risk.take_profit_atr_mult!r}'
+        )
+    if risk.trailing_stop_pct is not None:
+        long_args.append('trail_points=0')
+        long_args.append(
+            f'trail_offset=math.round((strategy.position_avg_price * {risk.trailing_stop_pct!r}) '
+            f'/ syminfo.mintick)'
+        )
+    elif risk.trailing_stop_atr_mult is not None:
+        long_args.append('trail_points=0')
+        long_args.append(
+            f'trail_offset=math.round((_entry_atr * {risk.trailing_stop_atr_mult!r}) '
+            f'/ syminfo.mintick)'
+        )
+    long_args.extend(
+        [
+            'comment_profit="take_profit"',
+            'comment_loss="stop_loss"',
+            'comment_trailing="trailing_stop"',
+        ]
+    )
+    lines.append('if strategy.position_size > 0')
+    lines.append(f'    strategy.exit({", ".join(long_args)})')
+
+    if risk.allow_short:
+        short_args: list[str] = ['"Short Exit"', 'from_entry="Short"']
+        if risk.stop_loss_pct is not None:
+            short_args.append(f'stop=strategy.position_avg_price * {1.0 + risk.stop_loss_pct!r}')
+        elif risk.stop_loss_atr_mult is not None:
+            short_args.append(
+                f'stop=strategy.position_avg_price + _entry_atr * {risk.stop_loss_atr_mult!r}'
+            )
+        if risk.take_profit_pct is not None:
+            short_args.append(f'limit=strategy.position_avg_price * {1.0 - risk.take_profit_pct!r}')
+        elif risk.take_profit_atr_mult is not None:
+            short_args.append(
+                f'limit=strategy.position_avg_price - _entry_atr * {risk.take_profit_atr_mult!r}'
+            )
+        if risk.trailing_stop_pct is not None:
+            short_args.append('trail_points=0')
+            short_args.append(
+                f'trail_offset=math.round((strategy.position_avg_price * {risk.trailing_stop_pct!r}) '
+                f'/ syminfo.mintick)'
+            )
+        elif risk.trailing_stop_atr_mult is not None:
+            short_args.append('trail_points=0')
+            short_args.append(
+                f'trail_offset=math.round((_entry_atr * {risk.trailing_stop_atr_mult!r}) '
+                f'/ syminfo.mintick)'
+            )
+        short_args.extend(
+            [
+                'comment_profit="take_profit"',
+                'comment_loss="stop_loss"',
+                'comment_trailing="trailing_stop"',
+            ]
+        )
+        lines.append('if strategy.position_size < 0')
+        lines.append(f'    strategy.exit({", ".join(short_args)})')
+
+    return lines
+
+
+class PineV6Compiler:
+    """Compile QuantEval IndicatorSpec and StrategySpec objects to Pine Script v6."""
+
+    def __init__(self, registry: ComponentRegistry | None = None) -> None:
+        self._registry = registry if registry is not None else DEFAULT_REGISTRY
+
+    def _collect_indicators(self, spec: StrategySpec) -> dict[str, IndicatorSpec]:
+        indicators = dict(spec.indicators)
+        if self._registry is None:
+            return indicators
+        roots = [
+            *spec.lets.values(),
+            *[
+                e
+                for e in (
+                    spec.long_entry,
+                    spec.long_exit,
+                    spec.short_entry,
+                    spec.short_exit,
+                    *spec.plots.values(),
+                )
+                if e is not None
+            ],
+        ]
+        for expr in roots:
+            for node in walk_expr(expr):
+                if (
+                    isinstance(node, IndicatorCallExpr)
+                    and node.name not in indicators
+                    and self._registry.has_indicator(node.name)
+                ):
+                    indicators[node.name] = self._registry.get_indicator(node.name)
+        return indicators
+
+    def _compile_embedded_indicators(
+        self,
+        indicators: dict[str, IndicatorSpec],
+        helper_defs: list[str],
+        counter: list[int],
+        timezone: str,
+    ) -> dict[str, tuple[str, list[str], list[str]]]:
+        fn_map: dict[str, tuple[str, list[str], list[str]]] = {}
+        for ind_name, ind_spec in indicators.items():
+            fn_name = f'_ind_{_sanitize_ident(ind_name, "fn_")}'
+            param_order = list(ind_spec.params.keys())
+            param_map = {p: _sanitize_ident(p, 'p_') for p in param_order}
+            let_map: dict[str, str] = {}
+            stmts: list[str] = []
+            emitter = _PineExprEmitter(
+                param_map=param_map,
+                let_map=let_map,
+                let_exprs=ind_spec.lets,
+                embedded_indicators=indicators,
+                indicator_fn_map=fn_map,
+                registry=self._registry,
+                helper_defs=helper_defs,
+                counter=counter,
+                timezone=timezone,
+            )
+            for l_name, l_expr in ind_spec.lets.items():
+                l_var = _sanitize_ident(l_name, 'l_')
+                val = emitter.emit(l_expr, stmts)
+                stmts.append(f'{l_var} = {val}')
+                let_map[l_name] = l_var
+
+            out_names = list(ind_spec.outputs.keys())
+            out_vars: list[str] = []
+            for o_name, o_expr in ind_spec.outputs.items():
+                o_var = _sanitize_ident(o_name, 'o_')
+                val = emitter.emit(o_expr, stmts)
+                stmts.append(f'{o_var} = {val}')
+                out_vars.append(o_var)
+
+            sig_params = ', '.join(param_map[p] for p in param_order)
+            fn_lines = [f'{fn_name}({sig_params}) =>']
+            for s in stmts:
+                fn_lines.append(f'    {s}')
+            ret_expr = out_vars[0] if len(out_vars) == 1 else f'[{", ".join(out_vars)}]'
+            fn_lines.append(f'    {ret_expr}')
+            helper_defs.append('\n'.join(fn_lines))
+            fn_map[ind_name] = (fn_name, param_order, out_names)
+        return fn_map
+
+    def compile_indicator(self, spec: IndicatorSpec) -> str:
+        """Compile an IndicatorSpec into a valid Pine Script v6 ``indicator(...)`` script."""
+        if spec.escape_hatch is not None and spec.escape_hatch.pine_code:
+            return _emit_escape_hatch_pine(spec.escape_hatch.pine_code)
+        if spec.escape_hatch is not None and not spec.outputs:
+            raise CompilationError(
+                f"IndicatorSpec '{spec.name}' uses an escape_hatch without pine_code"
+            )
+
+        counter = [0]
+        helper_defs: list[str] = []
+        param_map = {k: _sanitize_ident(k, 'p_') for k in spec.params}
+        let_map: dict[str, str] = {}
+        body_stmts: list[str] = []
+        emitter = _PineExprEmitter(
+            param_map=param_map,
+            let_map=let_map,
+            let_exprs=spec.lets,
+            embedded_indicators={},
+            indicator_fn_map={},
+            registry=self._registry,
+            helper_defs=helper_defs,
+            counter=counter,
+        )
+
+        for l_name, l_expr in spec.lets.items():
+            l_var = _sanitize_ident(l_name, 'l_')
+            val = emitter.emit(l_expr, body_stmts)
+            body_stmts.append(f'{l_var} = {val}')
+            let_map[l_name] = l_var
+
+        output_vars: list[tuple[str, str]] = []
+        for o_name, o_expr in spec.outputs.items():
+            o_var = _sanitize_ident(o_name, 'out_')
+            val = emitter.emit(o_expr, body_stmts)
+            body_stmts.append(f'{o_var} = {val}')
+            output_vars.append((o_name, o_var))
+
+        lines: list[str] = [
+            '//@version=6',
+            f'indicator({_pine_str(spec.name)}, overlay={_pine_bool(spec.overlay)})',
+            '',
+        ]
+        if spec.params:
+            lines.append('// Inputs')
+            for p_name, p_spec in spec.params.items():
+                lines.append(_emit_param_input(param_map[p_name], p_name, p_spec))
+            lines.append('')
+        if helper_defs:
+            lines.append('// Helpers')
+            lines.extend(helper_defs)
+            lines.append('')
+        lines.append('// Calculations')
+        lines.extend(body_stmts)
+        lines.append('')
+        lines.append('// Plots')
+        for o_name, o_var in output_vars:
+            lines.append(f'plot({o_var}, title={_pine_str(o_name)})')
+        return '\n'.join(lines) + '\n'
+
+    def compile_strategy(
+        self,
+        spec: StrategySpec,
+        *,
+        mode: str = 'strategy',
+    ) -> str:
+        """Compile a StrategySpec into Pine Script v6 (``strategy`` or ``indicator`` mode)."""
+        if mode not in {'strategy', 'indicator'}:
+            raise CompilationError(
+                f"Unsupported compile mode '{mode}'. Expected 'strategy' or 'indicator'."
+            )
+
+        if spec.escape_hatch is not None and spec.escape_hatch.pine_code:
+            return _emit_escape_hatch_pine(spec.escape_hatch.pine_code)
+        if spec.escape_hatch is not None and spec.long_entry is None and spec.short_entry is None:
+            raise CompilationError(
+                f"StrategySpec '{spec.name}' uses an escape_hatch without pine_code"
+            )
+
+        counter = [0]
+        helper_defs: list[str] = []
+        active_indicators = self._collect_indicators(spec)
+        fn_map = self._compile_embedded_indicators(
+            active_indicators, helper_defs, counter, spec.session.timezone
+        )
+
+        param_map = {k: _sanitize_ident(k, 'p_') for k in spec.params}
+        let_map: dict[str, str] = {}
+        body_stmts: list[str] = []
+        emitter = _PineExprEmitter(
+            param_map=param_map,
+            let_map=let_map,
+            let_exprs=spec.lets,
+            embedded_indicators=active_indicators,
+            indicator_fn_map=fn_map,
+            registry=self._registry,
+            helper_defs=helper_defs,
+            counter=counter,
+            timezone=spec.session.timezone,
+        )
+
+        for l_name, l_expr in spec.lets.items():
+            l_var = _sanitize_ident(l_name, 'l_')
+            val = emitter.emit(l_expr, body_stmts)
+            body_stmts.append(f'{l_var} = {val}')
+            let_map[l_name] = l_var
+
+        raw_long_entry = (
+            emitter.emit(spec.long_entry, body_stmts) if spec.long_entry is not None else 'false'
+        )
+        raw_long_exit = (
+            emitter.emit(spec.long_exit, body_stmts) if spec.long_exit is not None else 'false'
+        )
+        raw_short_entry = (
+            emitter.emit(spec.short_entry, body_stmts)
+            if (spec.short_entry is not None and spec.risk.allow_short)
+            else 'false'
+        )
+        raw_short_exit = (
+            emitter.emit(spec.short_exit, body_stmts) if spec.short_exit is not None else 'false'
+        )
+
+        plot_vars: list[tuple[str, str]] = []
+        for p_title, p_expr in spec.plots.items():
+            p_val = emitter.emit(p_expr, body_stmts)
+            plot_vars.append((p_title, p_val))
+
+        lines: list[str] = ['//@version=6']
+        if mode == 'strategy':
+            qty_pct = spec.risk.position_size_pct * 100.0
+            strat_args = [
+                _pine_str(spec.name),
+                'overlay=true',
+                'initial_capital=100000.0',
+                'default_qty_type=strategy.percent_of_equity',
+                f'default_qty_value={qty_pct!r}',
+                *_emit_commission_kwargs(spec.costs),
+                'margin_long=0',
+                'margin_short=0',
+                'process_orders_on_close=false',
+            ]
+            lines.append(f'strategy({", ".join(strat_args)})')
+        else:
+            lines.append(f'indicator({_pine_str(f"{spec.name} [Signals]")}, overlay=true)')
+        lines.append('')
+
+        if spec.params:
+            lines.append('// Inputs')
+            for p_name, p_spec in spec.params.items():
+                lines.append(_emit_param_input(param_map[p_name], p_name, p_spec))
+            lines.append('')
+
+        if helper_defs:
+            lines.append('// Helpers')
+            lines.extend(helper_defs)
+            lines.append('')
+
+        lines.append('// Indicators & Signals')
+        lines.extend(body_stmts)
+        lines.append('')
+
+        lines.append('// Session & Entry Window')
+        lines.extend(_emit_session_lines(spec.session, spec.timeframe.is_intraday))
+        lines.append(
+            f'long_entry_cond = ({raw_long_entry}) and in_entry_window and not is_eod_flatten'
+        )
+        lines.append(f'long_exit_cond = ({raw_long_exit}) and in_rth')
+        lines.append(
+            f'short_entry_cond = ({raw_short_entry}) and in_entry_window and not is_eod_flatten'
+        )
+        lines.append(f'short_exit_cond = ({raw_short_exit}) and in_rth')
+        lines.append('')
+
+        if mode == 'strategy':
+            lines.append('// Execution')
+            long_guard = (
+                'long_entry_cond'
+                if spec.risk.reverse_on_opposite
+                else 'long_entry_cond and strategy.position_size == 0'
+            )
+            short_guard = (
+                'short_entry_cond'
+                if spec.risk.reverse_on_opposite
+                else 'short_entry_cond and strategy.position_size == 0'
+            )
+            if spec.long_entry is not None:
+                lines.append(f'if {long_guard}')
+                lines.append('    strategy.entry("Long", strategy.long)')
+            if spec.long_exit is not None:
+                lines.append('if long_exit_cond and strategy.position_size > 0')
+                lines.append('    strategy.close("Long", comment="signal")')
+            if spec.short_entry is not None and spec.risk.allow_short:
+                lines.append(f'if {short_guard}')
+                lines.append('    strategy.entry("Short", strategy.short)')
+            if spec.short_exit is not None and spec.risk.allow_short:
+                lines.append('if short_exit_cond and strategy.position_size < 0')
+                lines.append('    strategy.close("Short", comment="signal")')
+
+            risk_lines = _emit_risk_exit_lines(spec.risk)
+            if risk_lines:
+                lines.append('')
+                lines.append('// Risk Controls')
+                lines.extend(risk_lines)
+
+            if spec.session.flatten_eod and spec.timeframe.is_intraday:
+                lines.append('')
+                lines.append('// End-of-Day Flatten')
+                lines.append('if is_eod_flatten and strategy.position_size != 0')
+                lines.append('    strategy.close_all(comment="eod_flatten")')
+        else:
+            lines.append('// Signal Markers')
+            lines.append(
+                'plotshape(long_entry_cond, title="Long Entry", style=shape.triangleup, '
+                'location=location.belowbar, color=color.new(color.green, 0), '
+                'size=size.small, text="LONG")'
+            )
+            lines.append(
+                'plotshape(short_entry_cond, title="Short Entry", style=shape.triangledown, '
+                'location=location.abovebar, color=color.new(color.red, 0), '
+                'size=size.small, text="SHORT")'
+            )
+            if spec.long_exit is not None:
+                lines.append(
+                    'plotshape(long_exit_cond, title="Long Exit", style=shape.xcross, '
+                    'location=location.abovebar, color=color.new(color.orange, 0), '
+                    'size=size.tiny)'
+                )
+            if spec.short_exit is not None:
+                lines.append(
+                    'plotshape(short_exit_cond, title="Short Exit", style=shape.xcross, '
+                    'location=location.belowbar, color=color.new(color.orange, 0), '
+                    'size=size.tiny)'
+                )
+            lines.append('')
+            lines.append('// Webhook JSON Alerts')
+            safe_name = spec.name.replace('"', '\\"')
+            lines.append('if long_entry_cond')
+            lines.append(
+                f'    alert(\'{{"strategy":"{safe_name}","action":"buy","side":"long",'
+                '"ticker":"\' + syminfo.ticker + \'","timeframe":"\' + timeframe.period + '
+                "'\",\"price\":' + str.tostring(close) + ',\"time\":' + str.tostring(time) + '}', "
+                'alert.freq_once_per_bar_close)'
+            )
+            lines.append('if short_entry_cond')
+            lines.append(
+                f'    alert(\'{{"strategy":"{safe_name}","action":"sell","side":"short",'
+                '"ticker":"\' + syminfo.ticker + \'","timeframe":"\' + timeframe.period + '
+                "'\",\"price\":' + str.tostring(close) + ',\"time\":' + str.tostring(time) + '}', "
+                'alert.freq_once_per_bar_close)'
+            )
+            lines.append(
+                f'alertcondition(long_entry_cond, title="Long Entry", '
+                f'message=\'{{"strategy":"{safe_name}","action":"buy","side":"long",'
+                '"ticker":"{{ticker}}","price":{{close}},"time":"{{timenow}}"}\')'
+            )
+            lines.append(
+                f'alertcondition(short_entry_cond, title="Short Entry", '
+                f'message=\'{{"strategy":"{safe_name}","action":"sell","side":"short",'
+                '"ticker":"{{ticker}}","price":{{close}},"time":"{{timenow}}"}\')'
+            )
+            if spec.long_exit is not None:
+                lines.append(
+                    f'alertcondition(long_exit_cond, title="Long Exit", '
+                    f'message=\'{{"strategy":"{safe_name}","action":"close_long",'
+                    '"ticker":"{{ticker}}","price":{{close}},"time":"{{timenow}}"}\')'
+                )
+            if spec.short_exit is not None:
+                lines.append(
+                    f'alertcondition(short_exit_cond, title="Short Exit", '
+                    f'message=\'{{"strategy":"{safe_name}","action":"close_short",'
+                    '"ticker":"{{ticker}}","price":{{close}},"time":"{{timenow}}"}\')'
+                )
+
+        if plot_vars:
+            lines.append('')
+            lines.append('// Plots')
+            for p_title, p_val in plot_vars:
+                lines.append(f'plot({p_val}, title={_pine_str(p_title)})')
+
+        return '\n'.join(lines) + '\n'

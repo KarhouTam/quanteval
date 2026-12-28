@@ -1,0 +1,82 @@
+schema_version: '2.0'
+kind: indicator
+name: ema_trend_ribbon
+description: Three-tier EMA trend ribbon (fast, mid, slow) with fast-slow trend spread.
+overlay: true
+params:
+  fast_len:
+    type: int
+    default: 8
+    min: 3
+    max: 30
+    step: 1
+    description: Fast EMA lookback period
+  mid_len:
+    type: int
+    default: 21
+    min: 10
+    max: 60
+    step: 1
+    description: Medium EMA lookback period
+  slow_len:
+    type: int
+    default: 55
+    min: 25
+    max: 200
+    step: 5
+    description: Slow EMA lookback period
+lets:
+  ema_fast:
+    kind: indicator
+    name: ema
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: fast_len
+  ema_mid:
+    kind: indicator
+    name: ema
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: mid_len
+  ema_slow:
+    kind: indicator
+    name: ema
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: slow_len
+outputs:
+  fast:
+    kind: ref
+    name: ema_fast
+  mid:
+    kind: ref
+    name: ema_mid
+  slow:
+    kind: ref
+    name: ema_slow
+  spread:
+    kind: binary
+    op: '-'
+    left:
+      kind: ref
+      name: ema_fast
+    right:
+      kind: ref
+      name: ema_slow
+tags:
+  - trend
+  - ema
+  - ribbon
+  - us_equities

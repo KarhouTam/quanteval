@@ -1,0 +1,72 @@
+schema_version: '2.0'
+kind: indicator
+name: vwap_atr_bands
+description: Session-resetting US RTH VWAP with symmetric ATR volatility envelope bands.
+overlay: true
+params:
+  atr_len:
+    type: int
+    default: 14
+    min: 5
+    max: 50
+    step: 1
+    description: Wilder ATR lookback length
+  band_mult:
+    type: float
+    default: 1.5
+    min: 0.5
+    max: 4.0
+    step: 0.25
+    description: ATR multiplier for upper and lower bands
+lets:
+  session_vwap:
+    kind: indicator
+    name: vwap
+    args:
+      source:
+        kind: series
+        field: hlc3
+  atr_val:
+    kind: indicator
+    name: atr
+    args:
+      length:
+        kind: param
+        name: atr_len
+  band_offset:
+    kind: binary
+    op: '*'
+    left:
+      kind: ref
+      name: atr_val
+    right:
+      kind: param
+      name: band_mult
+outputs:
+  basis:
+    kind: ref
+    name: session_vwap
+  upper:
+    kind: binary
+    op: '+'
+    left:
+      kind: ref
+      name: session_vwap
+    right:
+      kind: ref
+      name: band_offset
+  lower:
+    kind: binary
+    op: '-'
+    left:
+      kind: ref
+      name: session_vwap
+    right:
+      kind: ref
+      name: band_offset
+tags:
+  - vwap
+  - atr
+  - volatility
+  - intraday
+  - us_equities

@@ -1,0 +1,437 @@
+schema_version: '2.0'
+kind: indicator
+name: muse_regime_squeeze
+description: Composite Muse Agent indicator combining TTM Squeeze (BB/KC + LinReg
+  momentum), Choppiness Index (CHOP), and Kaufman Efficiency Ratio (KER).
+overlay: false
+params:
+  sqz_len:
+    type: int
+    default: 20
+    min: 10.0
+    max: 30.0
+    step: 2.0
+    description: TTM Squeeze length
+  bb_mult:
+    type: float
+    default: 2.0
+    min: 1.5
+    max: 2.5
+    step: 0.25
+    description: BB stdev mult
+  kc_mult:
+    type: float
+    default: 1.5
+    min: 1.0
+    max: 2.0
+    step: 0.25
+    description: TTM KC mult
+  chop_len:
+    type: int
+    default: 14
+    min: 8.0
+    max: 24.0
+    step: 2.0
+    description: CHOP lookback
+  er_len:
+    type: int
+    default: 10
+    min: 6.0
+    max: 20.0
+    step: 2.0
+    description: Kaufman ER lookback
+lets:
+  basis:
+    kind: indicator
+    name: sma
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: sqz_len
+  bb_dev:
+    kind: binary
+    op: '*'
+    left:
+      kind: param
+      name: bb_mult
+    right:
+      kind: indicator
+      name: stdev
+      args:
+        source:
+          kind: series
+          field: close
+        length:
+          kind: param
+          name: sqz_len
+  range_ma:
+    kind: indicator
+    name: sma
+    args:
+      source:
+        kind: indicator
+        name: tr
+        args: {}
+      length:
+        kind: param
+        name: sqz_len
+  sqz_on:
+    kind: binary
+    op: <
+    left:
+      kind: ref
+      name: bb_dev
+    right:
+      kind: binary
+      op: '*'
+      left:
+        kind: param
+        name: kc_mult
+      right:
+        kind: ref
+        name: range_ma
+  donch_mid:
+    kind: binary
+    op: '*'
+    left:
+      kind: binary
+      op: +
+      left:
+        kind: indicator
+        name: highest
+        args:
+          source:
+            kind: series
+            field: high
+          length:
+            kind: param
+            name: sqz_len
+      right:
+        kind: indicator
+        name: lowest
+        args:
+          source:
+            kind: series
+            field: low
+          length:
+            kind: param
+            name: sqz_len
+    right:
+      kind: literal
+      value: 0.5
+  mid_pt:
+    kind: binary
+    op: '*'
+    left:
+      kind: binary
+      op: +
+      left:
+        kind: ref
+        name: donch_mid
+      right:
+        kind: ref
+        name: basis
+    right:
+      kind: literal
+      value: 0.5
+  mom:
+    kind: indicator
+    name: linreg
+    args:
+      source:
+        kind: binary
+        op: '-'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: mid_pt
+      length:
+        kind: param
+        name: sqz_len
+      offset: 0
+  mom_prev:
+    kind: indicator
+    name: shift
+    args:
+      source:
+        kind: ref
+        name: mom
+      periods: 1
+  sum_tr:
+    kind: binary
+    op: '*'
+    left:
+      kind: indicator
+      name: sma
+      args:
+        source:
+          kind: indicator
+          name: tr
+          args: {}
+        length:
+          kind: param
+          name: chop_len
+    right:
+      kind: param
+      name: chop_len
+  hl_rng:
+    kind: binary
+    op: '-'
+    left:
+      kind: indicator
+      name: highest
+      args:
+        source:
+          kind: series
+          field: high
+        length:
+          kind: param
+          name: chop_len
+    right:
+      kind: indicator
+      name: lowest
+      args:
+        source:
+          kind: series
+          field: low
+        length:
+          kind: param
+          name: chop_len
+  chop_ratio:
+    kind: ternary
+    cond:
+      kind: binary
+      op: and
+      left:
+        kind: binary
+        op: '>'
+        left:
+          kind: ref
+          name: sum_tr
+        right:
+          kind: literal
+          value: 0.0
+      right:
+        kind: binary
+        op: '>'
+        left:
+          kind: ref
+          name: hl_rng
+        right:
+          kind: literal
+          value: 0.0
+    if_true:
+      kind: binary
+      op: /
+      left:
+        kind: ref
+        name: sum_tr
+      right:
+        kind: ternary
+        cond:
+          kind: binary
+          op: '>'
+          left:
+            kind: ref
+            name: hl_rng
+          right:
+            kind: literal
+            value: 0.0
+        if_true:
+          kind: ref
+          name: hl_rng
+        if_false:
+          kind: literal
+          value: 1.0
+    if_false:
+      kind: literal
+      value: 1.0
+  chop:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: hl_rng
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: binary
+      op: /
+      left:
+        kind: binary
+        op: '*'
+        left:
+          kind: literal
+          value: 100.0
+        right:
+          kind: unary
+          op: log
+          operand:
+            kind: ref
+            name: chop_ratio
+      right:
+        kind: unary
+        op: log
+        operand:
+          kind: param
+          name: chop_len
+    if_false:
+      kind: literal
+      value: 50.0
+  net_disp:
+    kind: unary
+    op: abs
+    operand:
+      kind: binary
+      op: '-'
+      left:
+        kind: series
+        field: close
+      right:
+        kind: indicator
+        name: shift
+        args:
+          source:
+            kind: series
+            field: close
+          periods:
+            kind: param
+            name: er_len
+  path_len:
+    kind: binary
+    op: '*'
+    left:
+      kind: indicator
+      name: sma
+      args:
+        source:
+          kind: unary
+          op: abs
+          operand:
+            kind: indicator
+            name: change
+            args:
+              source:
+                kind: series
+                field: close
+              length: 1
+        length:
+          kind: param
+          name: er_len
+    right:
+      kind: param
+      name: er_len
+  er:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: path_len
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: binary
+      op: /
+      left:
+        kind: ref
+        name: net_disp
+      right:
+        kind: ternary
+        cond:
+          kind: binary
+          op: '>'
+          left:
+            kind: ref
+            name: path_len
+          right:
+            kind: literal
+            value: 0.0
+        if_true:
+          kind: ref
+          name: path_len
+        if_false:
+          kind: literal
+          value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+  mom_norm:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: range_ma
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: binary
+      op: /
+      left:
+        kind: ref
+        name: mom
+      right:
+        kind: ternary
+        cond:
+          kind: binary
+          op: '>'
+          left:
+            kind: ref
+            name: range_ma
+          right:
+            kind: literal
+            value: 0.0
+        if_true:
+          kind: ref
+          name: range_ma
+        if_false:
+          kind: literal
+          value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+outputs:
+  sqz_on:
+    kind: ternary
+    cond:
+      kind: ref
+      name: sqz_on
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+  mom:
+    kind: ref
+    name: mom
+  mom_norm:
+    kind: ref
+    name: mom_norm
+  chop:
+    kind: ref
+    name: chop
+  er:
+    kind: ref
+    name: er
+tags:
+- muse_agent
+- ttm_squeeze
+- chop
+- ker
+- regime
+- volatility
+metadata: {}

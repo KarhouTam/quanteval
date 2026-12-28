@@ -1,0 +1,212 @@
+schema_version: '2.0'
+kind: strategy
+name: spy_1h_supertrend_rsi
+description: 1h SPY/QQQ Supertrend flip with RSI confirmation, causal 4h MTF trend filter, and fixed SL/TP.
+symbols:
+  - SPY
+  - QQQ
+timeframe: 1h
+params:
+  st_factor:
+    type: float
+    default: 2.5
+    min: 1.0
+    max: 5.0
+    step: 0.25
+    description: Supertrend ATR multiplier
+  st_atr_len:
+    type: int
+    default: 10
+    min: 5
+    max: 30
+    step: 1
+    description: Supertrend ATR lookback length
+  rsi_len:
+    type: int
+    default: 14
+    min: 5
+    max: 30
+    step: 1
+    description: RSI lookback period
+  rsi_long_min:
+    type: float
+    default: 45.0
+    min: 30.0
+    max: 65.0
+    step: 2.5
+    description: Minimum RSI for long entries
+  rsi_short_max:
+    type: float
+    default: 55.0
+    min: 35.0
+    max: 70.0
+    step: 2.5
+    description: Maximum RSI for short entries
+  htf_ema_len:
+    type: int
+    default: 10
+    min: 5
+    max: 50
+    step: 1
+    description: 4h higher-timeframe EMA regime length
+lets:
+  st_dir:
+    kind: indicator
+    name: supertrend
+    output: direction
+    args:
+      factor:
+        kind: param
+        name: st_factor
+      atr_length:
+        kind: param
+        name: st_atr_len
+  st_val:
+    kind: indicator
+    name: supertrend
+    output: value
+    args:
+      factor:
+        kind: param
+        name: st_factor
+      atr_length:
+        kind: param
+        name: st_atr_len
+  rsi_val:
+    kind: indicator
+    name: rsi
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: rsi_len
+  htf_bull:
+    kind: mtf
+    timeframe: 4h
+    expr:
+      kind: binary
+      op: '>'
+      left:
+        kind: series
+        field: close
+      right:
+        kind: indicator
+        name: ema
+        args:
+          source:
+            kind: series
+            field: close
+          length:
+            kind: param
+            name: htf_ema_len
+long_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: indicator
+      name: crossunder
+      args:
+        a:
+          kind: ref
+          name: st_dir
+        b:
+          kind: literal
+          value: 0.0
+    right:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: rsi_val
+      right:
+        kind: param
+        name: rsi_long_min
+  right:
+    kind: ref
+    name: htf_bull
+long_exit:
+  kind: indicator
+  name: crossover
+  args:
+    a:
+      kind: ref
+      name: st_dir
+    b:
+      kind: literal
+      value: 0.0
+short_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: indicator
+      name: crossover
+      args:
+        a:
+          kind: ref
+          name: st_dir
+        b:
+          kind: literal
+          value: 0.0
+    right:
+      kind: binary
+      op: '<'
+      left:
+        kind: ref
+        name: rsi_val
+      right:
+        kind: param
+        name: rsi_short_max
+  right:
+    kind: unary
+    op: not
+    operand:
+      kind: ref
+      name: htf_bull
+short_exit:
+  kind: indicator
+  name: crossunder
+  args:
+    a:
+      kind: ref
+      name: st_dir
+    b:
+      kind: literal
+      value: 0.0
+plots:
+  Supertrend:
+    kind: ref
+    name: st_val
+risk:
+  stop_loss_pct: 0.015
+  take_profit_pct: 0.03
+  position_size_pct: 1.0
+  allow_short: true
+  reverse_on_opposite: true
+  intrabar_fill_policy: conservative
+session:
+  timezone: America/New_York
+  rth_only: true
+  rth_start: '09:30'
+  rth_end: '16:00'
+  flatten_eod: false
+  flatten_minutes_before_close: 5
+costs:
+  commission_per_share: 0.0
+  commission_bps: 0.0
+  slippage_bps: 1.0
+  min_commission: 0.0
+tags:
+  - intraday
+  - 1h
+  - mtf
+  - supertrend
+  - rsi
+  - spy
