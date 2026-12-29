@@ -1,6 +1,6 @@
 # QuantEval
 
-![CI](https://github.com/KarhouTam/quanteval/actions/workflows/ci.yml/badge.svg) ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg) ![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)
+![CI](https://github.com/KarhouTam/quanteval/actions/workflows/ci.yml/badge.svg) [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE) ![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 
 QuantEval v2.0 is a Python 3.11+ quantitative research, Recursive Self-Improvement (RSI), and TradingView Pine Script v6 toolkit built for US equities and options (`QQQ`, `SPY`, and liquid US tickers) across `1m`, `5m`, `1h`, `4h`, and `1d` Regular Trading Hours (RTH) bars.
 

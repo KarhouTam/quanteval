@@ -46,4 +46,4 @@ Include the following when possible:
 
 ## License
 
-By contributing, you agree that your contributions will be released under the MIT License.
+By contributing, you agree that your contributions will be released under the MITNC-1.1 License.
