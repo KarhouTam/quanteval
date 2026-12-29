@@ -492,3 +492,43 @@ def test_timeframe_aware_metrics_and_drawdown_duration():
     scale = math.sqrt(Timeframe.H1.bars_per_year / Timeframe.D1.bars_per_year)
     assert s_1h.annual_volatility == pytest.approx(s_1d.annual_volatility * scale)
     assert s_1h.sharpe_ratio == pytest.approx(s_1d.sharpe_ratio * scale)
+
+
+def test_fast_engine_early_close_flatten_and_raw_trade_prices():
+    from datetime import date
+
+    day1 = pd.date_range('2026-11-27 09:30', periods=42, freq='5min', tz=US_EASTERN)
+    day2 = pd.date_range('2026-11-30 09:30', periods=78, freq='5min', tz=US_EASTERN)
+    idx = day1.append(day2)
+    df = pd.DataFrame(
+        {
+            'open': np.full(len(idx), 650.0),
+            'high': np.full(len(idx), 651.0),
+            'low': np.full(len(idx), 649.0),
+            'close': np.full(len(idx), 650.0),
+            'volume': np.full(len(idx), 100_000.0),
+        },
+        index=idx,
+    )
+    spec = StrategySpec(
+        name='early_close_eod',
+        timeframe=Timeframe.M5,
+        long_entry=bar_index.eq(0).build(),
+    )
+    res = FastBacktestEngine().run(
+        spec,
+        df,
+        execution=ExecutionConfig(
+            costs=CostConfig(slippage_bps=10.0),
+            session=SessionConfig(flatten_eod=True, flatten_minutes_before_close=10),
+        ),
+        early_closes={date(2026, 11, 27): '13:00'},
+    )
+    assert len(res.trades) == 1
+    t = res.trades[0]
+    assert t.exit_reason is ExitReason.EOD_FLATTEN
+    assert t.exit_time == pd.Timestamp('2026-11-27 12:50', tz=US_EASTERN)
+    assert t.raw_entry_price == pytest.approx(650.0)
+    assert t.raw_exit_price == pytest.approx(650.0)
+    assert t.entry_price == pytest.approx(650.65)
+    assert t.exit_price == pytest.approx(649.35)

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 import numpy as np
@@ -51,6 +53,7 @@ def _build_session_masks(
     index: pd.DatetimeIndex,
     timeframe: Timeframe,
     session: SessionConfig,
+    early_closes: Mapping[date, str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return ``(in_rth, in_entry_window, is_flatten_bar)`` boolean masks."""
     n = len(index)
@@ -61,12 +64,21 @@ def _build_session_masks(
 
     idx_et = index.tz_convert(US_EASTERN) if index.tz is not None else index.tz_localize(US_EASTERN)
     mod = idx_et.hour.to_numpy() * 60.0 + idx_et.minute.to_numpy() + idx_et.second.to_numpy() / 60.0
-    weekdays = idx_et.dayofweek.to_numpy() < 5
+    weekdays = idx_et.day_of_week.to_numpy() < 5
 
     rth_start = float(_parse_hhmm(session.rth_start))
-    rth_end = float(_parse_hhmm(session.rth_end))
+    rth_end_base = float(_parse_hhmm(session.rth_end))
+    rth_end = np.full(n, rth_end_base, dtype=float)
+    if early_closes:
+        idx_dates = idx_et.date
+        for early_date, close_hhmm in early_closes.items():
+            cutoff = min(rth_end_base, float(_parse_hhmm(close_hhmm)))
+            rth_end = np.where(idx_dates == early_date, cutoff, rth_end)
+
     entry_start = float(_parse_hhmm(session.entry_start)) if session.entry_start else rth_start
-    entry_end = float(_parse_hhmm(session.entry_end)) if session.entry_end else rth_end
+    entry_end = (
+        np.minimum(rth_end, float(_parse_hhmm(session.entry_end))) if session.entry_end else rth_end
+    )
 
     rth_mask = weekdays & (mod >= rth_start) & (mod < rth_end)
     in_rth = rth_mask if session.rth_only else np.ones(n, dtype=bool)
@@ -124,6 +136,7 @@ class FastBacktestEngine:
         execution: ExecutionConfig | None = None,
         htf_data: dict[Timeframe, pd.DataFrame] | None = None,
         benchmark_data: pd.DataFrame | None = None,
+        early_closes: Mapping[date, str] | None = None,
     ) -> BacktestResult:
         """Execute ``spec`` on ``data`` and return a complete ``BacktestResult``."""
         if (
@@ -193,7 +206,9 @@ class FastBacktestEngine:
         )
         atr_arr = atr(df, risk.atr_length).to_numpy(dtype=float) if need_atr else np.full(n, np.nan)
 
-        in_rth, in_entry_window, is_flatten_bar = _build_session_masks(timestamps, tf, session)
+        in_rth, in_entry_window, is_flatten_bar = _build_session_masks(
+            timestamps, tf, session, early_closes=early_closes
+        )
 
         realized_equity = float(exec_cfg.initial_capital)
         pos: _OpenPosition | None = None
@@ -295,6 +310,8 @@ class FastBacktestEngine:
                     exit_time=exit_time,
                     entry_price=current.entry_fill,
                     exit_price=exit_fill,
+                    raw_entry_price=current.entry_raw,
+                    raw_exit_price=raw_exit,
                     qty=current.qty,
                     gross_pnl=gross_pnl,
                     commission=total_comm,

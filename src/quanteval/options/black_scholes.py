@@ -12,7 +12,7 @@ from scipy.optimize import brentq
 from scipy.stats import norm
 
 from quanteval.exceptions import OptionPricingError
-from quanteval.types import Timeframe
+from quanteval.types import US_EASTERN, Timeframe
 
 OptionType = Literal['call', 'put']
 
@@ -266,8 +266,10 @@ def estimate_realized_vol(
 ) -> pd.Series:
     """Estimate timeframe-aware annualized rolling realized volatility.
 
-    Uses log returns scaled by ``sqrt(timeframe.bars_per_year)``, backfilling
-    early bars and flooring degenerate/zero-volatility segments at ``min_vol``.
+    For multi-day intraday ``DatetimeIndex`` series, computes annualized close-to-close
+    daily realized volatility shifted causally by one trading day so overnight close-to-open
+    gaps are never multiplied by ``sqrt(bars_per_year)``. For daily series or non-timestamped
+    series, uses rolling bar-to-bar log returns scaled by ``sqrt(timeframe.bars_per_year)``.
     """
     if window < 2:
         raise OptionPricingError(f'window must be >= 2, got {window}')
@@ -279,8 +281,46 @@ def estimate_realized_vol(
 
     prices = pd.to_numeric(close, errors='coerce').astype(float)
     positive_prices = prices.where(prices > 0.0)
-    log_returns = np.log(positive_prices / positive_prices.shift(1))
-    log_returns = log_returns.replace([np.inf, -np.inf], np.nan)
+
+    if timeframe.is_intraday and isinstance(close.index, pd.DatetimeIndex):
+        idx_et = (
+            close.index.tz_convert(US_EASTERN)
+            if close.index.tz is not None
+            else close.index.tz_localize(US_EASTERN)
+        )
+        dates = idx_et.normalize()
+        daily_close = positive_prices.groupby(dates).last().dropna()
+        if len(daily_close) >= 3:
+            daily_lr = np.log(daily_close / daily_close.shift(1)).replace([np.inf, -np.inf], np.nan)
+            daily_rv = daily_lr.rolling(window=window, min_periods=2).std(ddof=1) * math.sqrt(252.0)
+            daily_rv_causal = daily_rv.shift(1)
+            mapped = pd.Series(
+                dates.map(daily_rv_causal).to_numpy(dtype=float),
+                index=close.index,
+                dtype=float,
+            )
+            rv = mapped.ffill().bfill()
+            if rv.isna().all():
+                valid_daily = daily_lr.dropna()
+                fallback = (
+                    float(valid_daily.std(ddof=1)) * math.sqrt(252.0)
+                    if len(valid_daily) >= 2
+                    else 0.0
+                )
+                if not math.isfinite(fallback):
+                    fallback = 0.0
+                rv = pd.Series(max(fallback, min_vol), index=close.index, dtype=float)
+            else:
+                rv = rv.fillna(min_vol).clip(lower=min_vol)
+            rv.name = 'realized_vol'
+            return rv.astype(float)
+
+        log_returns = np.log(positive_prices / positive_prices.shift(1))
+        log_returns = log_returns.where(dates == pd.Series(dates, index=close.index).shift(1))
+        log_returns = log_returns.replace([np.inf, -np.inf], np.nan)
+    else:
+        log_returns = np.log(positive_prices / positive_prices.shift(1))
+        log_returns = log_returns.replace([np.inf, -np.inf], np.nan)
 
     annualizer = math.sqrt(timeframe.bars_per_year)
     rv = log_returns.rolling(window=window, min_periods=window).std(ddof=1) * annualizer

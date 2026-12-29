@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from datetime import date
+
 import numpy as np
 import pandas as pd
 
+from quanteval.data.calendar import USEquityCalendar
 from quanteval.exceptions import DataError
 from quanteval.types import REQUIRED_OHLCV_COLUMNS, US_EASTERN, Timeframe, validate_ohlcv_frame
 
@@ -17,21 +21,59 @@ _OHLCV_AGG: dict[str, tuple[str, str]] = {
 }
 
 
+def _hhmm_to_minutes(hhmm: str) -> int:
+    parts = hhmm.strip().split(':')
+    if len(parts) != 2:
+        raise DataError(f'Invalid HH:MM time string {hhmm!r}')
+    return int(parts[0]) * 60 + int(parts[1])
+
+
 def filter_rth(
     df: pd.DataFrame,
     start: str = '09:30',
     end: str = '16:00',
+    *,
+    respect_early_closes: bool = True,
+    early_closes: Mapping[date, str] | None = None,
 ) -> pd.DataFrame:
     """Filter an OHLCV DataFrame to US Regular Trading Hours in ``America/New_York``.
 
     Uses left-closed, right-open bounds ``[start, end)`` so ``09:30`` is included and
-    ``16:00`` (the first after-hours bar) is excluded.
+    ``16:00`` (the first after-hours bar) is excluded. When ``respect_early_closes=True``
+    (default), scheduled NYSE/NASDAQ early-close days (e.g. ``13:00`` ET) are truncated
+    at their early-close cutoff so illiquid after-hours prints are never treated as RTH.
     """
     normalized = validate_ohlcv_frame(df, require_tz=True)
     try:
-        return normalized.between_time(start, end, inclusive='left').copy()
+        filtered = normalized.between_time(start, end, inclusive='left').copy()
     except (TypeError, ValueError) as exc:
         raise DataError(f'Invalid RTH session bounds ({start!r}, {end!r}): {exc}') from exc
+
+    if not respect_early_closes or filtered.empty:
+        return filtered
+
+    idx_dates = filtered.index.date
+    early_map = (
+        dict(early_closes)
+        if early_closes is not None
+        else USEquityCalendar().early_closes(idx_dates.min(), idx_dates.max())
+    )
+    if not early_map:
+        return filtered
+
+    end_mins = _hhmm_to_minutes(end)
+    mod = (
+        filtered.index.hour.to_numpy() * 60.0
+        + filtered.index.minute.to_numpy()
+        + filtered.index.second.to_numpy() / 60.0
+    )
+    keep = np.ones(len(filtered), dtype=bool)
+    for early_date, close_hhmm in early_map.items():
+        cutoff = float(min(end_mins, _hhmm_to_minutes(close_hhmm)))
+        day_mask = idx_dates == early_date
+        if np.any(day_mask):
+            keep &= ~(day_mask & (mod >= cutoff))
+    return filtered.loc[keep].copy()
 
 
 def infer_bar_minutes(df: pd.DataFrame) -> float | None:

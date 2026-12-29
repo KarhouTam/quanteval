@@ -254,6 +254,8 @@ class Trade(BaseModel):
     exit_time: pd.Timestamp
     entry_price: float
     exit_price: float
+    raw_entry_price: float | None = None
+    raw_exit_price: float | None = None
     qty: float
     gross_pnl: float
     commission: float
@@ -347,6 +349,7 @@ class OptionOverlayConfig(BaseModel):
     risk_free_rate: float = Field(default=0.045, ge=0.0, le=0.25)
     dividend_yield: float = Field(default=0.008, ge=0.0, le=0.15)
     spread_bps: float = Field(default=50.0, ge=0.0)
+    min_half_spread: float = Field(default=0.01, ge=0.0)
     commission_per_contract: float = Field(default=0.65, ge=0.0)
     max_risk_pct: float = Field(default=0.02, gt=0.001, le=0.5)
     contract_multiplier: int = Field(default=100, ge=1)

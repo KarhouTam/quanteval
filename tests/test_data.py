@@ -584,3 +584,73 @@ def test_alpaca_sip_default_0930_anchoring_and_cache_provenance(tmp_path, qqq_5m
         catalog.load_bars(
             'QQQ', Timeframe.H1, start='2025-01-01', end='2025-01-07', provider='local'
         )
+
+
+def test_us_equity_early_close_calendar_filter_rth_and_alpaca_calendar():
+    from datetime import date
+
+    from quanteval.contracts import MarketCalendarProvider
+    from quanteval.data import USEquityCalendar
+
+    cal = USEquityCalendar()
+    assert isinstance(cal, MarketCalendarProvider)
+    early = cal.early_closes(date(2024, 1, 1), date(2027, 12, 31))
+    assert early == {
+        date(2024, 7, 3): '13:00',
+        date(2024, 11, 29): '13:00',
+        date(2024, 12, 24): '13:00',
+        date(2025, 7, 3): '13:00',
+        date(2025, 11, 28): '13:00',
+        date(2025, 12, 24): '13:00',
+        date(2026, 11, 27): '13:00',
+        date(2026, 12, 24): '13:00',
+        date(2027, 11, 26): '13:00',
+    }
+
+    idx = pd.DatetimeIndex(
+        [
+            '2026-11-27 09:30',
+            '2026-11-27 12:55',
+            '2026-11-27 13:00',
+            '2026-11-27 15:55',
+            '2026-11-30 09:30',
+            '2026-11-30 15:55',
+        ],
+        tz=US_EASTERN,
+    )
+    df = pd.DataFrame(
+        {
+            'open': [650.0] * 6,
+            'high': [651.0] * 6,
+            'low': [649.0] * 6,
+            'close': [650.5] * 6,
+            'volume': [100_000.0] * 6,
+        },
+        index=idx,
+    )
+    filtered = filter_rth(df)
+    assert [ts.strftime('%Y-%m-%d %H:%M') for ts in filtered.index] == [
+        '2026-11-27 09:30',
+        '2026-11-27 12:55',
+        '2026-11-30 09:30',
+        '2026-11-30 15:55',
+    ]
+    untrimmed = filter_rth(df, respect_early_closes=False)
+    assert len(untrimmed) == 6
+
+    cal_payload = [
+        {'date': '2026-11-27', 'open': '09:30', 'close': '13:00'},
+        {'date': '2026-11-30', 'open': '09:30', 'close': '16:00'},
+    ]
+
+    def fake_cal_urlopen(req, timeout=30.0):
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(cal_payload).encode()
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = None
+        return resp
+
+    prov = AlpacaProvider(api_key='k', api_secret='s')
+    with patch('urllib.request.urlopen', side_effect=fake_cal_urlopen):
+        fetched_early = prov.fetch_early_closes('2026-11-25', '2026-12-01')
+    assert fetched_early == {date(2026, 11, 27): '13:00'}

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import typer
@@ -14,15 +14,6 @@ from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
-from quanteval.data import (
-    AlpacaProvider,
-    DataCatalog,
-    infer_bar_minutes,
-    infer_timeframe,
-    load_ohlcv_file,
-    resample_bars,
-)
-from quanteval.data.providers import slice_ohlcv_frame
 from quanteval.dsl import (
     DEFAULT_REGISTRY,
     ComponentRegistry,
@@ -30,25 +21,7 @@ from quanteval.dsl import (
     StrategySpec,
     export_json_schemas,
 )
-from quanteval.engine import FastBacktestEngine
 from quanteval.exceptions import DataError, DSLError, QuantEvalError
-from quanteval.options import BlackScholesOptionOverlay
-from quanteval.pine import (
-    PineV6Compiler,
-    PineV6Validator,
-    PineValidationResult,
-    PyneCoreBackend,
-    PyneCoreCompiler,
-    TradingViewParityChecker,
-)
-from quanteval.reporting import save_html_report
-from quanteval.rsi import (
-    ExperimentLedger,
-    GateConfig,
-    LedgerEntry,
-    PromotionPipeline,
-    SearchEngine,
-)
 from quanteval.types import (
     BacktestResult,
     ExecutionConfig,
@@ -56,6 +29,12 @@ from quanteval.types import (
     OptionOverlayResult,
     Timeframe,
 )
+
+if TYPE_CHECKING:
+    from quanteval.contracts import OptionModel
+    from quanteval.engine import FastBacktestEngine
+    from quanteval.pine.pyne_backend import PyneCoreBackend
+    from quanteval.pine.validator import PineValidationResult
 
 app = typer.Typer(
     name='quanteval',
@@ -78,25 +57,24 @@ app.add_typer(ledger_app, name='ledger')
 app.add_typer(library_app, name='library')
 
 
-class _ConfiguredOptionOverlay(BlackScholesOptionOverlay):
-    """Adapter supplying CLI-configured OptionOverlayConfig defaults to PromotionPipeline."""
+def _make_option_overlay(default_config: OptionOverlayConfig) -> OptionModel:
+    from quanteval.options import BlackScholesOptionOverlay
 
-    def __init__(self, default_config: OptionOverlayConfig) -> None:
-        super().__init__()
-        self._default_config = default_config
+    class _ConfiguredOptionOverlay(BlackScholesOptionOverlay):
+        def simulate(
+            self,
+            underlying_result: BacktestResult,
+            config: OptionOverlayConfig | None = None,
+            *,
+            iv_series: pd.Series | None = None,
+        ) -> OptionOverlayResult:
+            return super().simulate(
+                underlying_result,
+                config=config if config is not None else default_config,
+                iv_series=iv_series,
+            )
 
-    def simulate(
-        self,
-        underlying_result: BacktestResult,
-        config: OptionOverlayConfig | None = None,
-        *,
-        iv_series: pd.Series | None = None,
-    ) -> OptionOverlayResult:
-        return super().simulate(
-            underlying_result,
-            config=config if config is not None else self._default_config,
-            iv_series=iv_series,
-        )
+    return _ConfiguredOptionOverlay()
 
 
 def _sanitize_json(obj: Any) -> Any:
@@ -164,6 +142,9 @@ def _load_bars(
     refresh: bool = False,
 ) -> pd.DataFrame:
     if data_path is not None:
+        from quanteval.data import infer_bar_minutes, load_ohlcv_file, resample_bars
+        from quanteval.data.providers import slice_ohlcv_frame
+
         df = load_ohlcv_file(data_path)
         if start is not None or end is not None:
             df = slice_ohlcv_frame(df, start=start, end=end)
@@ -176,6 +157,8 @@ def _load_bars(
         if inferred_mins is not None and inferred_mins < timeframe.minutes - 1e-6:
             df = resample_bars(df, timeframe, rth_only=rth_only)
         return df
+
+    from quanteval.data import DataCatalog
 
     catalog = DataCatalog(cache_dir=cache_dir, default_provider=provider)
     return catalog.load_bars(
@@ -192,13 +175,19 @@ def _load_bars(
 def _make_engine(backend: str) -> FastBacktestEngine | PyneCoreBackend:
     key = backend.strip().lower()
     if key == 'fast':
+        from quanteval.engine import FastBacktestEngine
+
         return FastBacktestEngine()
     if key == 'pynecore':
+        from quanteval.pine.pyne_backend import PyneCoreBackend
+
         return PyneCoreBackend()
     raise QuantEvalError(f"Unsupported backend '{backend}'. Expected 'fast' or 'pynecore'.")
 
 
 def _dataframe_metadata(df: pd.DataFrame) -> dict[str, Any]:
+    from quanteval.data import infer_timeframe
+
     inferred = infer_timeframe(df)
     return {
         'rows': len(df),
@@ -235,6 +224,8 @@ def data_fetch(
 ) -> None:
     """Fetch OHLCV bars from a provider and cache them in Parquet."""
     try:
+        from quanteval.data import AlpacaProvider, DataCatalog
+
         timeframe = Timeframe.parse(tf)
         prov_key = provider.strip().lower()
         custom_providers: dict[str, Any] = {}
@@ -295,6 +286,8 @@ def data_import_file(
 ) -> None:
     """Import a local Parquet/CSV file into the Parquet bar catalog."""
     try:
+        from quanteval.data import DataCatalog
+
         timeframe = Timeframe.parse(tf)
         catalog = DataCatalog(cache_dir=cache_dir)
         df = catalog.import_file(
@@ -333,6 +326,8 @@ def data_resample(
 ) -> None:
     """Resample an OHLCV file using TradingView-aligned 09:30 ET anchoring."""
     try:
+        from quanteval.data import load_ohlcv_file, resample_bars
+
         target_tf = Timeframe.parse(to)
         raw_df = load_ohlcv_file(path)
         resampled = resample_bars(raw_df, target_tf, rth_only=rth_only)
@@ -372,6 +367,8 @@ def data_inspect(
 ) -> None:
     """Inspect cached datasets in the Parquet store or a single local OHLCV file."""
     try:
+        from quanteval.data import DataCatalog, load_ohlcv_file
+
         if file is not None:
             df = load_ohlcv_file(file)
             payload = {'file': str(file), **_dataframe_metadata(df)}
@@ -853,6 +850,8 @@ def backtest(
 
         opt_result: OptionOverlayResult | None = None
         if options:
+            from quanteval.options import BlackScholesOptionOverlay
+
             opt_cfg = OptionOverlayConfig(
                 target_delta=option_delta,
                 dte=option_dte,
@@ -862,6 +861,8 @@ def backtest(
 
         ledger_run_id: str | None = None
         if ledger is not None:
+            from quanteval.rsi import ExperimentLedger, LedgerEntry
+
             exp_ledger = ExperimentLedger(ledger)
             entry = LedgerEntry(
                 strategy_name=spec.name,
@@ -957,6 +958,9 @@ def evaluate(
 ) -> None:
     """Run the 3-stage anti-overfitting promotion gate pipeline and record to the ledger."""
     try:
+        from quanteval.engine import FastBacktestEngine
+        from quanteval.rsi import ExperimentLedger, GateConfig, PromotionPipeline
+
         spec = _load_strategy_spec(spec_path)
         sym = (symbol or (spec.symbols[0] if spec.symbols else 'QQQ')).strip().upper()
         timeframe = Timeframe.parse(tf) if tf is not None else spec.timeframe
@@ -1004,11 +1008,13 @@ def evaluate(
             )
 
         exp_ledger = ExperimentLedger(ledger)
-        parity_verifier = (
-            TradingViewParityChecker() if (parity or gate_cfg.require_parity) else None
-        )
+        parity_verifier = None
+        if parity or gate_cfg.require_parity:
+            from quanteval.pine.parity import TradingViewParityChecker
+
+            parity_verifier = TradingViewParityChecker()
         option_model = (
-            _ConfiguredOptionOverlay(
+            _make_option_overlay(
                 OptionOverlayConfig(
                     target_delta=option_delta,
                     dte=option_dte,
@@ -1101,6 +1107,9 @@ def search(
             rth_only=spec.session.rth_only,
             refresh=refresh,
         )
+        from quanteval.engine import FastBacktestEngine
+        from quanteval.rsi import ExperimentLedger, SearchEngine
+
         exp_ledger = ExperimentLedger(ledger)
         search_engine = SearchEngine(FastBacktestEngine(), ledger=exp_ledger)
 
@@ -1211,6 +1220,8 @@ def pine_compile(
         spec = _load_any_spec(spec_path)
         target_key = target.strip().lower()
         if target_key == 'pine':
+            from quanteval.pine.pine_compiler import PineV6Compiler
+
             compiler = PineV6Compiler()
             code = (
                 compiler.compile_indicator(spec)
@@ -1218,6 +1229,8 @@ def pine_compile(
                 else compiler.compile_strategy(spec, mode=mode)
             )
         elif target_key == 'pyne':
+            from quanteval.pine.pyne_compiler import PyneCoreCompiler
+
             pyne_compiler = PyneCoreCompiler()
             code = (
                 pyne_compiler.compile_indicator(spec)
@@ -1229,6 +1242,8 @@ def pine_compile(
 
         validation: PineValidationResult | None = None
         if validate:
+            from quanteval.pine.validator import PineV6Validator, PineValidationResult
+
             if target_key == 'pine':
                 validation = PineV6Validator.validate(code)
             else:
@@ -1309,6 +1324,9 @@ def pine_verify_parity(
             rth_only=spec.session.rth_only,
             refresh=refresh,
         )
+        from quanteval.engine import FastBacktestEngine
+        from quanteval.pine.parity import TradingViewParityChecker
+
         fast_result = FastBacktestEngine().run(spec, df, symbol=sym, timeframe=timeframe)
         checker = TradingViewParityChecker()
         if tv_trades is not None:
@@ -1365,6 +1383,8 @@ def ledger_list(
 ) -> None:
     """List recorded experiments from the RSI ledger."""
     try:
+        from quanteval.rsi import ExperimentLedger
+
         exp_ledger = ExperimentLedger(ledger)
         entries = exp_ledger.list_entries(
             strategy_name=strategy,
@@ -1406,6 +1426,8 @@ def ledger_show(
 ) -> None:
     """Show full details of a single ledger entry."""
     try:
+        from quanteval.rsi import ExperimentLedger
+
         exp_ledger = ExperimentLedger(ledger)
         entry = exp_ledger.get(run_id)
         if entry is None:
@@ -1428,6 +1450,8 @@ def ledger_lineage(
 ) -> None:
     """Show parent-to-child ancestry chain for a ledger run."""
     try:
+        from quanteval.rsi import ExperimentLedger
+
         exp_ledger = ExperimentLedger(ledger)
         chain = exp_ledger.lineage(run_id)
         if not chain:
@@ -1458,6 +1482,8 @@ def ledger_leaderboard(
 ) -> None:
     """Display top ledger runs ranked by a performance metric."""
     try:
+        from quanteval.rsi import ExperimentLedger
+
         exp_ledger = ExperimentLedger(ledger)
         entries = exp_ledger.leaderboard(metric=metric, stage=stage, limit=limit)
         items = [e.model_dump(mode='json') for e in entries]
@@ -1484,6 +1510,8 @@ def ledger_diagnose(
 ) -> None:
     """Return structured failure diagnostics and suggested next mutations for a run."""
     try:
+        from quanteval.rsi import ExperimentLedger
+
         exp_ledger = ExperimentLedger(ledger)
         diag = exp_ledger.diagnose(run_id)
         if json_output:
@@ -1557,12 +1585,16 @@ def report(
 
         opt_result: OptionOverlayResult | None = None
         if options:
+            from quanteval.options import BlackScholesOptionOverlay
+
             opt_cfg = OptionOverlayConfig(
                 target_delta=option_delta,
                 dte=option_dte,
                 max_risk_pct=option_risk_pct,
             )
             opt_result = BlackScholesOptionOverlay().simulate(result, config=opt_cfg)
+
+        from quanteval.reporting import save_html_report
 
         saved = save_html_report(result, out, option_result=opt_result, title=title)
         payload: dict[str, Any] = {

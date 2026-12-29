@@ -241,6 +241,7 @@ class DSLEvaluator:
             htf_cache={},
             base_timeframe=base_timeframe,
             session=session or SessionConfig(),
+            ind_cache={},
         )
 
     def evaluate_indicator(
@@ -255,6 +256,8 @@ class DSLEvaluator:
         session: SessionConfig | None = None,
         _call_stack: tuple[str, ...] = (),
         _htf_cache: dict[Timeframe, pd.DataFrame] | None = None,
+        _ind_cache: dict[tuple[Any, ...], dict[str, pd.Series]] | None = None,
+        _validated: bool = False,
     ) -> dict[str, pd.Series]:
         """Evaluate an ``IndicatorSpec`` returning a mapping of output name -> Series."""
         if spec.name in _call_stack:
@@ -262,7 +265,7 @@ class DSLEvaluator:
             raise DSLError(f'Circular indicator reference detected: {chain}')
         next_stack = (*_call_stack, spec.name)
 
-        df = validate_ohlcv_frame(data)
+        df = data if _validated else validate_ohlcv_frame(data)
         resolved = spec.default_params()
         if params:
             for key, val in params.items():
@@ -282,6 +285,7 @@ class DSLEvaluator:
 
         sess = session or SessionConfig()
         htf_cache = {} if _htf_cache is None else _htf_cache
+        ind_cache = {} if _ind_cache is None else _ind_cache
         active_indicators = indicators or {}
         local_env: dict[str, pd.Series] = {}
         for let_name, let_expr in spec.lets.items():
@@ -296,6 +300,7 @@ class DSLEvaluator:
                 base_timeframe=base_timeframe,
                 session=sess,
                 call_stack=next_stack,
+                ind_cache=ind_cache,
             )
 
         outputs: dict[str, pd.Series] = {}
@@ -311,6 +316,7 @@ class DSLEvaluator:
                 base_timeframe=base_timeframe,
                 session=sess,
                 call_stack=next_stack,
+                ind_cache=ind_cache,
             )
         return outputs
 
@@ -328,6 +334,7 @@ class DSLEvaluator:
         resolved = spec.resolve_params(params)
         sess = session if session is not None else spec.session
         htf_cache: dict[Timeframe, pd.DataFrame] = {}
+        ind_cache: dict[tuple[Any, ...], dict[str, pd.Series]] = {}
 
         local_env: dict[str, pd.Series] = {}
         for let_name, let_expr in spec.lets.items():
@@ -341,6 +348,7 @@ class DSLEvaluator:
                 htf_cache=htf_cache,
                 base_timeframe=spec.timeframe,
                 session=sess,
+                ind_cache=ind_cache,
             )
 
         def _eval_bool(expr: Expr | None) -> pd.Series | None:
@@ -356,6 +364,7 @@ class DSLEvaluator:
                 htf_cache=htf_cache,
                 base_timeframe=spec.timeframe,
                 session=sess,
+                ind_cache=ind_cache,
             )
             return s.fillna(False).astype(bool)
 
@@ -371,6 +380,7 @@ class DSLEvaluator:
                 htf_cache=htf_cache,
                 base_timeframe=spec.timeframe,
                 session=sess,
+                ind_cache=ind_cache,
             )
 
         return StrategyEvaluation(
@@ -428,7 +438,7 @@ class DSLEvaluator:
         if field_name == 'is_rth':
             if base_timeframe is Timeframe.D1 and np.all(mod == 0.0):
                 return pd.Series(True, index=df.index, dtype=bool)
-            weekdays = idx_et.dayofweek.to_numpy() < 5
+            weekdays = idx_et.day_of_week.to_numpy() < 5
             mask = weekdays & (mod >= rth_start) & (mod < rth_end)
             return pd.Series(mask, index=df.index, dtype=bool)
 
@@ -468,6 +478,7 @@ class DSLEvaluator:
         base_timeframe: Timeframe | None,
         session: SessionConfig,
         call_stack: tuple[str, ...] = (),
+        ind_cache: dict[tuple[Any, ...], dict[str, pd.Series]] | None = None,
     ) -> pd.Series:
         if isinstance(expr, LiteralExpr):
             dtype = bool if isinstance(expr.value, bool) else float
@@ -502,6 +513,7 @@ class DSLEvaluator:
                 base_timeframe=base_timeframe,
                 session=session,
                 call_stack=call_stack,
+                ind_cache=ind_cache,
             )
             if expr.op == '-':
                 return -operand.astype(float)
@@ -529,6 +541,7 @@ class DSLEvaluator:
                 base_timeframe=base_timeframe,
                 session=session,
                 call_stack=call_stack,
+                ind_cache=ind_cache,
             )
             right = self._eval_node(
                 expr.right,
@@ -541,6 +554,7 @@ class DSLEvaluator:
                 base_timeframe=base_timeframe,
                 session=session,
                 call_stack=call_stack,
+                ind_cache=ind_cache,
             )
             op = expr.op
             if op == '+':
@@ -583,6 +597,7 @@ class DSLEvaluator:
                     base_timeframe=base_timeframe,
                     session=session,
                     call_stack=call_stack,
+                    ind_cache=ind_cache,
                 )
                 .fillna(False)
                 .astype(bool)
@@ -598,6 +613,7 @@ class DSLEvaluator:
                 base_timeframe=base_timeframe,
                 session=session,
                 call_stack=call_stack,
+                ind_cache=ind_cache,
             )
             if_false = self._eval_node(
                 expr.if_false,
@@ -610,6 +626,7 @@ class DSLEvaluator:
                 base_timeframe=base_timeframe,
                 session=session,
                 call_stack=call_stack,
+                ind_cache=ind_cache,
             )
             both_bool = pd.api.types.is_bool_dtype(if_true.dtype) and pd.api.types.is_bool_dtype(
                 if_false.dtype
@@ -629,6 +646,7 @@ class DSLEvaluator:
                 base_timeframe=base_timeframe,
                 session=session,
                 call_stack=call_stack,
+                ind_cache=ind_cache,
             )
 
         if isinstance(expr, MTFExpr):
@@ -642,6 +660,7 @@ class DSLEvaluator:
                 base_timeframe=base_timeframe,
                 session=session,
                 call_stack=call_stack,
+                ind_cache=ind_cache,
             )
 
         raise DSLError(f'Unsupported expression node type: {type(expr).__name__}')
@@ -659,6 +678,7 @@ class DSLEvaluator:
         base_timeframe: Timeframe | None,
         session: SessionConfig,
         call_stack: tuple[str, ...] = (),
+        ind_cache: dict[tuple[Any, ...], dict[str, pd.Series]] | None = None,
     ) -> pd.Series:
         resolved_args: dict[str, Any] = {}
         for arg_name, raw_val in expr.args.items():
@@ -680,14 +700,29 @@ class DSLEvaluator:
                     base_timeframe=base_timeframe,
                     session=session,
                     call_stack=call_stack,
+                    ind_cache=ind_cache,
                 )
             else:
                 resolved_args[arg_name] = raw_val
 
-        # 1. Embedded IndicatorSpec on strategy
-        if expr.name in indicators:
+        def _eval_spec_cached(ind_spec: IndicatorSpec) -> dict[str, pd.Series]:
+            cache_key: tuple[Any, ...] | None = None
+            if ind_cache is not None and all(
+                isinstance(v, (int, float, bool, str, type(None))) for v in resolved_args.values()
+            ):
+                cache_key = (
+                    id(df),
+                    id(ind_spec),
+                    base_timeframe,
+                    session.rth_start,
+                    session.rth_end,
+                    tuple(sorted((k, type(v).__name__, v) for k, v in resolved_args.items())),
+                )
+                cached = ind_cache.get(cache_key)
+                if cached is not None:
+                    return cached
             outputs = self.evaluate_indicator(
-                indicators[expr.name],
+                ind_spec,
                 df,
                 params=resolved_args,
                 indicators=indicators,
@@ -696,22 +731,21 @@ class DSLEvaluator:
                 session=session,
                 _call_stack=call_stack,
                 _htf_cache=htf_cache,
+                _ind_cache=ind_cache,
+                _validated=True,
             )
+            if cache_key is not None and ind_cache is not None:
+                ind_cache[cache_key] = outputs
+            return outputs
+
+        # 1. Embedded IndicatorSpec on strategy
+        if expr.name in indicators:
+            outputs = _eval_spec_cached(indicators[expr.name])
             return self._select_output(expr.name, outputs, expr.output)
 
         # 2. Registered IndicatorSpec in ComponentRegistry
         if self.registry.has_indicator(expr.name):
-            outputs = self.evaluate_indicator(
-                self.registry.get_indicator(expr.name),
-                df,
-                params=resolved_args,
-                indicators=indicators,
-                htf_data=htf_data,
-                base_timeframe=base_timeframe,
-                session=session,
-                _call_stack=call_stack,
-                _htf_cache=htf_cache,
-            )
+            outputs = _eval_spec_cached(self.registry.get_indicator(expr.name))
             return self._select_output(expr.name, outputs, expr.output)
 
         # 3. Registered custom Python escape-hatch indicator
@@ -761,6 +795,7 @@ class DSLEvaluator:
         base_timeframe: Timeframe | None,
         session: SessionConfig,
         call_stack: tuple[str, ...] = (),
+        ind_cache: dict[tuple[Any, ...], dict[str, pd.Series]] | None = None,
     ) -> pd.Series:
         target_tf = expr.timeframe
         if base_timeframe is not None and target_tf.minutes <= base_timeframe.minutes:
@@ -788,5 +823,6 @@ class DSLEvaluator:
             base_timeframe=target_tf,
             session=session,
             call_stack=call_stack,
+            ind_cache=ind_cache,
         )
         return _project_htf_causally(htf_series, df.index, target_tf)

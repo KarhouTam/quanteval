@@ -813,3 +813,45 @@ def test_scalar_arg_rejects_dynamic_series_and_causal_is_last_bar(qqq_5m_bars, q
     eth_flags = ev.evaluate_expr(is_last_bar, with_eth, base_timeframe=Timeframe.M5)
     assert bool(eth_flags.loc[day1 + pd.Timedelta(hours=15, minutes=55)])
     assert not bool(eth_flags.loc[day1 + pd.Timedelta(hours=16, minutes=5)])
+
+
+def test_vwap_stdev_bands_bar0_fp_dust_and_evaluator_memoization(qqq_5m_bars, monkeypatch):
+    ind_dir = Path(__file__).resolve().parent.parent / 'library' / 'indicators'
+    vwap_spec = IndicatorSpec.load(ind_dir / 'vwap_stdev_bands.yaml')
+
+    idx = pd.DatetimeIndex(
+        [
+            '2026-12-23 09:30',
+            '2026-12-23 09:35',
+            '2026-12-23 09:40',
+        ],
+        tz=US_EASTERN,
+    )
+    bar0_df = pd.DataFrame(
+        {
+            'open': [610.52, 613.05, 613.40],
+            'high': [613.05, 613.80, 614.00],
+            'low': [610.32, 612.80, 613.10],
+            'close': [613.05, 613.40, 613.90],
+            'volume': [3_300_972.0, 1_412_300.0, 1_398_450.0],
+        },
+        index=idx,
+    )
+    ev = DSLEvaluator()
+    out = ev.evaluate_indicator(vwap_spec, bar0_df)
+    assert float(out['zscore'].iloc[0]) == 0.0
+    assert abs(float(out['zscore'].iloc[1])) < 10.0
+
+    strat_dir = Path(__file__).resolve().parent.parent / 'library' / 'strategies'
+    strat = StrategySpec.load(strat_dir / 'qqq_5m_ema_pullback_pd_levels.yaml')
+    calls: list[str] = []
+    orig = DSLEvaluator.evaluate_indicator
+
+    def counting_eval(self, spec, *args, **kwargs):
+        calls.append(spec.name)
+        return orig(self, spec, *args, **kwargs)
+
+    monkeypatch.setattr(DSLEvaluator, 'evaluate_indicator', counting_eval)
+    ev.evaluate_strategy(strat, qqq_5m_bars.iloc[: 5 * 78])
+    assert calls.count('ema_pullback_trend') == 1
+    assert calls.count('prior_day_levels') == 1

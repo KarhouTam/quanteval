@@ -1,5 +1,6 @@
 """US market data layer: providers, TradingView-aligned resampler, Parquet cache, and catalog."""
 
+from quanteval.data.calendar import USEquityCalendar, us_equity_early_closes
 from quanteval.data.catalog import DataCatalog
 from quanteval.data.providers import (
     AlpacaProvider,
@@ -15,10 +16,12 @@ __all__ = [
     'DataCatalog',
     'LocalFileProvider',
     'ParquetBarStore',
+    'USEquityCalendar',
     'YFinanceProvider',
     'filter_rth',
     'infer_bar_minutes',
     'infer_timeframe',
     'load_ohlcv_file',
     'resample_bars',
+    'us_equity_early_closes',
 ]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Protocol, runtime_checkable
 
 import pandas as pd
@@ -15,6 +16,17 @@ from quanteval.types import (
     ParityReport,
     Timeframe,
 )
+
+
+@runtime_checkable
+class MarketCalendarProvider(Protocol):
+    """Protocol for US market early-close session calendars."""
+
+    name: str
+
+    def early_closes(self, start: date, end: date) -> dict[date, str]:
+        """Return ``{date: 'HH:MM'}`` ET close times for early-close sessions in ``[start, end]``."""
+        ...
 
 
 @runtime_checkable

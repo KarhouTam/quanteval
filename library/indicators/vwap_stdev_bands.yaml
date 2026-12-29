@@ -206,7 +206,7 @@ lets:
         name: stdev_val
       right:
         kind: literal
-        value: 0.0
+        value: 1.0e-06
     if_true:
       kind: ref
       name: stdev_val
@@ -312,7 +312,7 @@ outputs:
         name: stdev_val
       right:
         kind: literal
-        value: 0.0
+        value: 1.0e-06
     if_true:
       kind: binary
       op: /

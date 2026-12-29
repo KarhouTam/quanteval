@@ -518,3 +518,88 @@ def test_overlay_zero_dte_intraday_and_empty_trades() -> None:
     assert out_empty.option_summary.max_drawdown == 0.0
     assert out_empty.option_summary.timeframe is Timeframe.M5
     assert out_empty.option_summary.bars_count == len(ts)
+
+
+def test_estimate_realized_vol_intraday_uses_causal_daily_rv(qqq_5m_bars) -> None:
+    df = qqq_5m_bars.copy()
+    dates = df.index.normalize()
+    unique_days = dates.unique()
+    for i, day in enumerate(unique_days):
+        gap = 1.04 if i % 2 == 1 else 0.98
+        if i > 0:
+            df.loc[dates >= day, 'close'] *= gap
+
+    rv = estimate_realized_vol(df['close'], Timeframe.M5, window=10)
+    last_day = unique_days[-1]
+    day_rv = rv.loc[dates == last_day]
+    assert day_rv.nunique() == 1
+
+    daily_close = df['close'].groupby(dates).last()
+    expected_prev_rv = float(estimate_realized_vol(daily_close, Timeframe.D1, window=10).iloc[-2])
+    assert float(day_rv.iloc[0]) == pytest.approx(expected_prev_rv, rel=1e-12)
+
+    perturbed = df.copy()
+    perturbed.loc[dates == last_day, 'close'] *= 1.25
+    rv_perturbed = estimate_realized_vol(perturbed['close'], Timeframe.M5, window=10)
+    assert float(rv_perturbed.loc[dates == last_day].iloc[0]) == pytest.approx(
+        float(day_rv.iloc[0]), rel=1e-12
+    )
+
+
+def test_overlay_min_half_spread_trading_time_0dte_and_raw_spot() -> None:
+    start = pd.Timestamp('2025-01-06 09:30', tz=US_EASTERN)
+    ts = pd.date_range(start, periods=78, freq='5min')
+    closes = [650.0] * len(ts)
+    t_entry = ts[72]
+    t_exit = ts[76]
+    trade = Trade(
+        trade_id=1,
+        symbol='QQQ',
+        side=Side.LONG,
+        entry_time=t_entry,
+        exit_time=t_exit,
+        entry_price=650.65,
+        exit_price=649.35,
+        raw_entry_price=650.0,
+        raw_exit_price=650.0,
+        qty=100.0,
+        gross_pnl=0.0,
+        commission=0.0,
+        slippage=130.0,
+        net_pnl=-130.0,
+        return_pct=-0.002,
+        bars_held=4,
+        duration_minutes=20.0,
+        exit_reason=ExitReason.SIGNAL,
+    )
+    res = _make_backtest_result(closes, [trade], timeframe=Timeframe.M5, timestamps=ts)
+    cfg = OptionOverlayConfig(
+        target_delta=0.50,
+        dte=0,
+        iv_mode='fixed',
+        fixed_iv=0.20,
+        spread_bps=50.0,
+        commission_per_contract=0.0,
+        max_risk_pct=0.05,
+    )
+    assert cfg.min_half_spread == pytest.approx(0.01)
+    out = BlackScholesOptionOverlay().simulate(res, cfg)
+    assert len(out.option_trades) == 1
+    ot = out.option_trades[0]
+
+    assert ot.entry_spot == pytest.approx(650.0)
+    assert ot.exit_spot == pytest.approx(650.0)
+
+    rem_hours = (pd.Timestamp('2025-01-06 16:00', tz=US_EASTERN) - t_entry).total_seconds() / 3600.0
+    trading_t = rem_hours / (252.0 * 6.5)
+    expected_mid = bs_price(
+        650.0,
+        ot.strike,
+        trading_t,
+        cfg.risk_free_rate,
+        cfg.dividend_yield,
+        0.20,
+        'call',
+    )
+    assert ot.entry_premium - expected_mid >= 0.01 - 1e-9
+    assert ot.spread_cost >= 0.02 * ot.contracts * 100 - 1e-9

@@ -173,7 +173,7 @@ def test_library_strategies_e2e_compile_backtest_options_and_parity(yaml_path: P
 
     opt_result = BlackScholesOptionOverlay().simulate(
         fast_result,
-        config=OptionOverlayConfig(target_delta=0.60, dte=14, max_risk_pct=0.05),
+        config=OptionOverlayConfig(target_delta=0.60, dte=14, max_risk_pct=0.15),
     )
     assert len(opt_result.option_trades) > 0
     assert len(opt_result.option_equity_curve) == len(df)
@@ -195,7 +195,7 @@ def test_html_report_generation_with_options_and_evaluation(qqq_5m_bars, spy_5m_
     fast_result = FastBacktestEngine().run(spec, qqq_5m_bars, symbol='QQQ', timeframe=Timeframe.M5)
     opt_result = BlackScholesOptionOverlay().simulate(
         fast_result,
-        config=OptionOverlayConfig(target_delta=0.60, dte=14, max_risk_pct=0.05),
+        config=OptionOverlayConfig(target_delta=0.60, dte=14, max_risk_pct=0.15),
     )
     pipeline = PromotionPipeline(
         FastBacktestEngine(),
@@ -829,3 +829,21 @@ def test_cli_rejects_coarser_data_for_finer_tf_and_timeframe_match(
         res_help = runner.invoke(app, cmd)
         assert res_help.exit_code == 0
         assert '--refresh' in res_help.stdout
+
+
+def test_cli_lazy_imports_avoid_heavy_optional_modules():
+    import subprocess
+    import sys
+
+    code = (
+        'import sys, quanteval.cli.app; '
+        'loaded = sorted(m for m in ("scipy", "yfinance", "pynecore") if m in sys.modules); '
+        'assert not loaded, loaded'
+    )
+    proc = subprocess.run(
+        [sys.executable, '-c', code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout

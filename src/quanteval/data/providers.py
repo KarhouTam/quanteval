@@ -11,11 +11,11 @@ import urllib.parse
 import urllib.request
 import warnings
 from collections.abc import Mapping
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
-import yfinance as yf
 
 from quanteval.data.resampler import filter_rth, resample_bars
 from quanteval.exceptions import DataError
@@ -256,6 +256,8 @@ class YFinanceProvider:
                 kwargs['end'] = end_ts
 
         try:
+            import yfinance as yf
+
             raw = yf.Ticker(sym).history(**kwargs)
         except Exception as exc:
             raise DataError(f'yfinance fetch failed for {sym} ({tf.value}): {exc}') from exc
@@ -473,6 +475,57 @@ class AlpacaProvider:
                 raise DataError(f'No RTH bars returned by Alpaca for {sym} ({tf.value})')
 
         return df
+
+    def fetch_early_closes(
+        self,
+        start: str | date | pd.Timestamp,
+        end: str | date | pd.Timestamp,
+        *,
+        trading_base_url: str = 'https://paper-api.alpaca.markets/v2',
+    ) -> dict[date, str]:
+        """Fetch early-close cutoffs (``close != '16:00'``) from Alpaca ``/v2/calendar``."""
+        api_key, api_secret = self._resolve_credentials()
+        start_str = (
+            start.isoformat()
+            if isinstance(start, date)
+            else pd.Timestamp(start).strftime('%Y-%m-%d')
+        )
+        end_str = (
+            end.isoformat() if isinstance(end, date) else pd.Timestamp(end).strftime('%Y-%m-%d')
+        )
+        url = (
+            f'{trading_base_url.rstrip("/")}/calendar?'
+            f'{urllib.parse.urlencode({"start": start_str, "end": end_str})}'
+        )
+        req = urllib.request.Request(
+            url,
+            headers={
+                'APCA-API-KEY-ID': api_key,
+                'APCA-API-SECRET-KEY': api_secret,
+                'Accept': 'application/json',
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                payload = json.loads(resp.read().decode('utf-8'))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode('utf-8', errors='replace').strip()
+            raise DataError(f'Alpaca calendar HTTP {exc.code}: {detail}') from exc
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            raise DataError(f'Alpaca calendar request failed: {exc}') from exc
+
+        if not isinstance(payload, list):
+            raise DataError('Alpaca calendar returned unexpected payload format')
+
+        early: dict[date, str] = {}
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            day_str = item.get('date')
+            close_str = item.get('close')
+            if isinstance(day_str, str) and isinstance(close_str, str) and close_str != '16:00':
+                early[date.fromisoformat(day_str)] = close_str
+        return early
 
 
 class LocalFileProvider:

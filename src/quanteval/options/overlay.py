@@ -29,7 +29,14 @@ from quanteval.types import (
 
 _SECONDS_PER_DAY = 86_400.0
 _DAYS_PER_YEAR = 365.0
+_TRADING_HOURS_PER_YEAR = 252.0 * 6.5
 _FINITE_RATIO_CAP = 999.0
+
+
+def _dte_days_to_years(dte_days: float, *, is_zero_dte: bool) -> float:
+    if is_zero_dte:
+        return (dte_days * 24.0) / _TRADING_HOURS_PER_YEAR
+    return dte_days / _DAYS_PER_YEAR
 
 
 class BaseOptionModel(ABC):
@@ -112,8 +119,12 @@ class BlackScholesOptionOverlay(BaseOptionModel):
         last_realized_idx = 0
 
         for trade in sorted_trades:
-            entry_spot = float(trade.entry_price)
-            exit_spot = float(trade.exit_price)
+            entry_spot = float(
+                trade.raw_entry_price if trade.raw_entry_price is not None else trade.entry_price
+            )
+            exit_spot = float(
+                trade.raw_exit_price if trade.raw_exit_price is not None else trade.exit_price
+            )
             if entry_spot <= 0.0 or exit_spot <= 0.0:
                 raise OptionPricingError(
                     f'Underlying trade {trade.trade_id} has non-positive spot prices: '
@@ -125,14 +136,15 @@ class BlackScholesOptionOverlay(BaseOptionModel):
                 (trade.exit_time - trade.entry_time).total_seconds() / _SECONDS_PER_DAY,
                 0.0,
             )
+            is_zero_dte = cfg.dte == 0
             entry_dte_days = _compute_entry_dte_days(trade.entry_time, cfg.dte, elapsed_days)
             exit_dte_days = max(entry_dte_days - elapsed_days, 0.0)
 
             entry_iv = _lookup_iv(iv_lookup, trade.entry_time, cfg.fixed_iv)
             exit_iv = _lookup_iv(iv_lookup, trade.exit_time, entry_iv)
 
-            entry_t = entry_dte_days / _DAYS_PER_YEAR
-            exit_t = exit_dte_days / _DAYS_PER_YEAR
+            entry_t = _dte_days_to_years(entry_dte_days, is_zero_dte=is_zero_dte)
+            exit_t = _dte_days_to_years(exit_dte_days, is_zero_dte=is_zero_dte)
 
             strike = solve_strike_for_delta(
                 spot=entry_spot,
@@ -165,8 +177,10 @@ class BlackScholesOptionOverlay(BaseOptionModel):
                 option_type=option_type,
             )
 
-            entry_ask = entry_mid * (1.0 + half_spread_rate)
-            exit_bid = max(exit_mid * (1.0 - half_spread_rate), 0.0)
+            entry_half_spread = max(entry_mid * half_spread_rate, cfg.min_half_spread)
+            exit_half_spread = max(exit_mid * half_spread_rate, cfg.min_half_spread)
+            entry_ask = entry_mid + entry_half_spread
+            exit_bid = max(exit_mid - exit_half_spread, 0.0)
 
             contract_debit = entry_ask * cfg.contract_multiplier
             round_trip_comm = 2.0 * cfg.commission_per_contract
@@ -249,7 +263,10 @@ class BlackScholesOptionOverlay(BaseOptionModel):
                             (bar_ts - trade.entry_time).total_seconds() / _SECONDS_PER_DAY,
                             0.0,
                         )
-                        bar_rem_t = max(entry_dte_days - bar_elapsed, 0.0) / _DAYS_PER_YEAR
+                        bar_rem_t = _dte_days_to_years(
+                            max(entry_dte_days - bar_elapsed, 0.0),
+                            is_zero_dte=is_zero_dte,
+                        )
                         bar_iv = _lookup_iv(iv_lookup, bar_ts, entry_iv)
                         mtm_mid = bs_price(
                             spot=max(bar_spot, 1e-6),
