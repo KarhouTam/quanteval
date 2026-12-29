@@ -18,7 +18,7 @@ from pynecore.types.ohlcv import OHLCV
 
 from quanteval.dsl.registry import DEFAULT_REGISTRY, ComponentRegistry
 from quanteval.dsl.spec import StrategySpec
-from quanteval.exceptions import ExecutionError
+from quanteval.exceptions import DSLError, ExecutionError
 from quanteval.pine.pyne_compiler import PyneCoreCompiler
 from quanteval.types import (
     US_EASTERN,
@@ -253,7 +253,11 @@ def _compute_performance_summary(
 
     downside = np.minimum(excess, 0.0)
     downside_std = float(np.sqrt(np.mean(downside * downside))) if bars_count > 0 else 0.0
-    sortino = (excess_mean / downside_std) * math.sqrt(ann) if downside_std > 0.0 else 0.0
+    sortino = (
+        (excess_mean / downside_std) * math.sqrt(ann)
+        if (ret_std > 1e-12 and downside_std > 1e-12)
+        else 0.0
+    )
 
     running_max = equity_curve.cummax()
     drawdown = equity_curve / running_max - 1.0
@@ -388,6 +392,15 @@ class PyneCoreBackend:
         elif params:
             resolved_params = dict(params)
 
+        # Validate transitive MTF timeframes before compiling or executing
+        referenced_tfs = spec.referenced_timeframes(registry=self._registry)
+        for req_tf in referenced_tfs:
+            if req_tf.minutes <= tf.minutes:
+                raise DSLError(
+                    f"MTF timeframe '{req_tf.value}' must be strictly higher than "
+                    f"base timeframe '{tf.value}'"
+                )
+
         is_escape_hatch = spec.escape_hatch is not None
         if is_escape_hatch:
             assert spec.escape_hatch is not None
@@ -410,7 +423,7 @@ class PyneCoreBackend:
             )
 
         # Discover higher timeframes needed for request.security(...)
-        needed_tfs: set[Timeframe] = set(spec.referenced_timeframes())
+        needed_tfs: set[Timeframe] = set(referenced_tfs)
         if htf_data:
             needed_tfs.update(htf_data.keys())
         for raw_tf in _SECURITY_TF_RE.findall(script_source):

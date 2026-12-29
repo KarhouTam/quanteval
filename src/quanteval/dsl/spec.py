@@ -5,14 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from quanteval.dsl.expr import Expr, MTFExpr, ParamRefExpr, RefExpr, walk_expr
+from quanteval.dsl.expr import Expr, IndicatorCallExpr, MTFExpr, ParamRefExpr, RefExpr, walk_expr
 from quanteval.exceptions import DSLError
 from quanteval.types import CostConfig, RiskConfig, SessionConfig, Timeframe
+
+if TYPE_CHECKING:
+    from quanteval.dsl.registry import ComponentRegistry
 
 
 class ParamSpec(BaseModel):
@@ -53,7 +56,12 @@ class ParamSpec(BaseModel):
             return value
         if isinstance(value, bool):
             raise DSLError(f'Expected {self.type}, got bool')
-        coerced: int | float = int(value) if self.type == 'int' else float(value)
+        try:
+            coerced: int | float = int(value) if self.type == 'int' else float(value)
+        except (TypeError, ValueError) as exc:
+            raise DSLError(
+                f'Expected scalar {self.type} parameter value, got {type(value).__name__}'
+            ) from exc
         if self.min is not None and coerced < self.min:
             raise DSLError(f'Parameter value {coerced} < min {self.min}')
         if self.max is not None and coerced > self.max:
@@ -105,8 +113,16 @@ def _validate_expr_references(
                 raise DSLError(
                     f"Let '{let_name}' references undefined or forward let '{node.name}'"
                 )
-            if isinstance(node, MTFExpr) and base_timeframe is not None:
-                if node.timeframe.minutes <= base_timeframe.minutes:
+            if isinstance(node, MTFExpr):
+                for inner in walk_expr(node.expr):
+                    if (
+                        isinstance(inner, IndicatorCallExpr)
+                        and inner.name.strip().lower() == 'tod_avg'
+                    ):
+                        raise DSLError(
+                            "Intraday primitive 'tod_avg' is not supported inside MTFExpr"
+                        )
+                if base_timeframe is not None and node.timeframe.minutes <= base_timeframe.minutes:
                     raise DSLError(
                         f"MTF timeframe '{node.timeframe.value}' must be strictly higher than "
                         f"base timeframe '{base_timeframe.value}'"
@@ -119,8 +135,16 @@ def _validate_expr_references(
                 raise DSLError(f"Unknown parameter '{node.name}' referenced in expression")
             if isinstance(node, RefExpr) and node.name not in defined_lets:
                 raise DSLError(f"Expression references undefined let '{node.name}'")
-            if isinstance(node, MTFExpr) and base_timeframe is not None:
-                if node.timeframe.minutes <= base_timeframe.minutes:
+            if isinstance(node, MTFExpr):
+                for inner in walk_expr(node.expr):
+                    if (
+                        isinstance(inner, IndicatorCallExpr)
+                        and inner.name.strip().lower() == 'tod_avg'
+                    ):
+                        raise DSLError(
+                            "Intraday primitive 'tod_avg' is not supported inside MTFExpr"
+                        )
+                if base_timeframe is not None and node.timeframe.minutes <= base_timeframe.minutes:
                     raise DSLError(
                         f"MTF timeframe '{node.timeframe.value}' must be strictly higher than "
                         f"base timeframe '{base_timeframe.value}'"
@@ -276,9 +300,38 @@ class StrategySpec(BaseModel):
             data['params'][key]['default'] = coerced
         return StrategySpec.model_validate(data)
 
-    def referenced_timeframes(self) -> list[Timeframe]:
-        """Return sorted unique higher timeframes referenced by MTFExpr nodes."""
+    def referenced_timeframes(self, registry: ComponentRegistry | None = None) -> list[Timeframe]:
+        """Return sorted unique higher timeframes referenced directly or via indicators."""
+        if registry is None:
+            from quanteval.dsl.registry import DEFAULT_REGISTRY
+
+            active_registry: ComponentRegistry | None = DEFAULT_REGISTRY
+        else:
+            active_registry = registry
+
         tfs: set[Timeframe] = set()
+        visited_indicators: set[str] = set()
+
+        def _scan_exprs(exprs: list[Expr]) -> None:
+            for expr in exprs:
+                for node in walk_expr(expr):
+                    if isinstance(node, MTFExpr):
+                        tfs.add(node.timeframe)
+                    elif isinstance(node, IndicatorCallExpr):
+                        ind_name = node.name
+                        if ind_name in visited_indicators:
+                            continue
+                        ind_spec: IndicatorSpec | None = None
+                        if ind_name in self.indicators:
+                            ind_spec = self.indicators[ind_name]
+                        elif active_registry is not None and active_registry.has_indicator(
+                            ind_name
+                        ):
+                            ind_spec = active_registry.get_indicator(ind_name)
+                        if ind_spec is not None:
+                            visited_indicators.add(ind_name)
+                            _scan_exprs([*ind_spec.lets.values(), *ind_spec.outputs.values()])
+
         all_exprs = [
             *self.lets.values(),
             *[
@@ -293,10 +346,7 @@ class StrategySpec(BaseModel):
                 if e is not None
             ],
         ]
-        for expr in all_exprs:
-            for node in walk_expr(expr):
-                if isinstance(node, MTFExpr):
-                    tfs.add(node.timeframe)
+        _scan_exprs(all_exprs)
         return sorted(tfs, key=lambda tf: tf.minutes)
 
     def content_hash(self) -> str:

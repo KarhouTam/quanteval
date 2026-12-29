@@ -17,6 +17,7 @@ from quanteval.types import (
     US_EASTERN,
     BacktestResult,
     ExecutionConfig,
+    ExitReason,
     ParityDiff,
     ParityReport,
     Side,
@@ -101,14 +102,28 @@ class TradingViewParityChecker:
         return_tol: float = 0.05,
     ) -> ParityReport:
         """Compare two BacktestResult objects across trades, timing, fill prices, and returns."""
-        ref_trades = reference.trades
-        cand_trades = candidate.trades
+        ref_trades = list(reference.trades)
+        cand_trades = list(candidate.trades)
+        diffs: list[ParityDiff] = []
+        notes: list[str] = []
+
+        ref_has_eod = any(t.exit_reason is ExitReason.END_OF_DATA for t in ref_trades)
+        cand_has_eod = any(t.exit_reason is ExitReason.END_OF_DATA for t in cand_trades)
+        if ref_has_eod != cand_has_eod:
+            if ref_has_eod:
+                dropped = sum(1 for t in ref_trades if t.exit_reason is ExitReason.END_OF_DATA)
+                ref_trades = [t for t in ref_trades if t.exit_reason is not ExitReason.END_OF_DATA]
+                notes.append(f'Excluded {dropped} synthetic end_of_data trade(s) from reference')
+            else:
+                dropped = sum(1 for t in cand_trades if t.exit_reason is ExitReason.END_OF_DATA)
+                cand_trades = [
+                    t for t in cand_trades if t.exit_reason is not ExitReason.END_OF_DATA
+                ]
+                notes.append(f'Excluded {dropped} synthetic end_of_data trade(s) from candidate')
+
         ref_count = len(ref_trades)
         cand_count = len(cand_trades)
         trade_count_match = ref_count == cand_count
-
-        diffs: list[ParityDiff] = []
-        notes: list[str] = []
 
         if not trade_count_match:
             diffs.append(

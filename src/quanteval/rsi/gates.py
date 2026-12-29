@@ -238,7 +238,7 @@ def _aggregate_oos_summary(
         if gross_loss > 0.0:
             profit_factor = gross_win / gross_loss
         elif gross_win > 0.0:
-            profit_factor = 99.99
+            profit_factor = 999.0
         else:
             profit_factor = 0.0
         num_trades = len(all_trades)

@@ -411,6 +411,8 @@ def test_zero_trades_and_escape_hatch_error(qqq_5m_bars):
     assert res.trades == []
     assert res.summary.num_trades == 0
     assert res.summary.total_return == 0.0
+    assert res.summary.sharpe_ratio == 0.0
+    assert res.summary.sortino_ratio == 0.0
     assert (res.equity_curve == 100_000.0).all()
 
     pyne_only = StrategySpec(

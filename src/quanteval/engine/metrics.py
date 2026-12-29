@@ -102,7 +102,9 @@ def compute_performance_summary(
         downside = np.minimum(excess.to_numpy(dtype=float), 0.0)
         downside_dev = math.sqrt(float(np.mean(downside * downside)))
         sortino_ratio = (
-            _safe_float((excess_mean / downside_dev) * sqrt_bpy) if downside_dev > 1e-12 else 0.0
+            _safe_float((excess_mean / downside_dev) * sqrt_bpy)
+            if (ret_std > 1e-12 and downside_dev > 1e-12)
+            else 0.0
         )
     else:
         annual_volatility = 0.0

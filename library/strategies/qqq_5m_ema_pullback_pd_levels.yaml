@@ -1,0 +1,385 @@
+schema_version: '2.0'
+kind: strategy
+name: qqq_5m_ema_pullback_pd_levels
+description: 5m QQQ/SPY EMA 9/20 pullback trend continuation aligned with VWAP, prior-day levels, causal 1h MTF bias, fast RSI pullback timing, and lunch-chop avoidance.
+symbols:
+  - QQQ
+  - SPY
+timeframe: 5m
+params:
+  fast_ema_len:
+    type: int
+    default: 9
+    min: 3
+    max: 30
+    step: 1
+    description: Fast 5m EMA lookback length
+  slow_ema_len:
+    type: int
+    default: 20
+    min: 10
+    max: 60
+    step: 1
+    description: Slow 5m EMA lookback length
+  htf_1h_ema:
+    type: int
+    default: 10
+    min: 3
+    max: 50
+    step: 1
+    description: 1h higher-timeframe EMA regime length
+  rsi_fast_len:
+    type: int
+    default: 2
+    min: 2
+    max: 7
+    step: 1
+    description: Fast RSI lookback for pullback entry timing
+  rsi_os:
+    type: float
+    default: 30.0
+    min: 5.0
+    max: 45.0
+    step: 5.0
+    description: Fast RSI oversold threshold for long pullbacks
+  rsi_ob:
+    type: float
+    default: 70.0
+    min: 55.0
+    max: 95.0
+    step: 5.0
+    description: Fast RSI overbought threshold for short pullbacks
+  pullback_atr:
+    type: float
+    default: 1.0
+    min: 0.25
+    max: 2.5
+    step: 0.25
+    description: Maximum ATR distance from slow EMA for valid pullback entry
+lets:
+  session_vwap:
+    kind: indicator
+    name: vwap_stdev_bands
+    output: vwap
+    args: {}
+  pdh:
+    kind: indicator
+    name: prior_day_levels
+    output: pdh
+    args: {}
+  pdl:
+    kind: indicator
+    name: prior_day_levels
+    output: pdl
+    args: {}
+  ema_fast:
+    kind: indicator
+    name: ema_pullback_trend
+    output: ema_fast
+    args:
+      fast_len:
+        kind: param
+        name: fast_ema_len
+      slow_len:
+        kind: param
+        name: slow_ema_len
+  ema_slow:
+    kind: indicator
+    name: ema_pullback_trend
+    output: ema_slow
+    args:
+      fast_len:
+        kind: param
+        name: fast_ema_len
+      slow_len:
+        kind: param
+        name: slow_ema_len
+  trend_dir:
+    kind: indicator
+    name: ema_pullback_trend
+    output: trend_dir
+    args:
+      fast_len:
+        kind: param
+        name: fast_ema_len
+      slow_len:
+        kind: param
+        name: slow_ema_len
+  dist_slow_atr:
+    kind: indicator
+    name: ema_pullback_trend
+    output: dist_slow_atr
+    args:
+      fast_len:
+        kind: param
+        name: fast_ema_len
+      slow_len:
+        kind: param
+        name: slow_ema_len
+  h1_bull:
+    kind: indicator
+    name: mtf_trend_alignment
+    output: h1_bull
+    args:
+      htf_1h_ema:
+        kind: param
+        name: htf_1h_ema
+  rsi_fast:
+    kind: indicator
+    name: rsi_pullback
+    output: rsi_fast
+    args:
+      fast_len:
+        kind: param
+        name: rsi_fast_len
+  is_lunch_chop:
+    kind: indicator
+    name: intraday_session_phase
+    output: is_lunch_chop
+    args: {}
+  neg_pullback_atr:
+    kind: unary
+    op: '-'
+    operand:
+      kind: param
+      name: pullback_atr
+  active_session:
+    kind: binary
+    op: '<'
+    left:
+      kind: ref
+      name: is_lunch_chop
+    right:
+      kind: literal
+      value: 0.5
+long_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: binary
+      op: and
+      left:
+        kind: binary
+        op: and
+        left:
+          kind: binary
+          op: and
+          left:
+            kind: binary
+            op: and
+            left:
+              kind: ref
+              name: active_session
+            right:
+              kind: binary
+              op: '>'
+              left:
+                kind: ref
+                name: trend_dir
+              right:
+                kind: literal
+                value: 0.0
+          right:
+            kind: binary
+            op: '>'
+            left:
+              kind: series
+              field: close
+            right:
+              kind: ref
+              name: session_vwap
+        right:
+          kind: binary
+          op: '>'
+          left:
+            kind: ref
+            name: h1_bull
+          right:
+            kind: literal
+            value: 0.5
+      right:
+        kind: binary
+        op: '>'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: pdl
+    right:
+      kind: binary
+      op: '<'
+      left:
+        kind: ref
+        name: rsi_fast
+      right:
+        kind: param
+        name: rsi_os
+  right:
+    kind: binary
+    op: '<='
+    left:
+      kind: ref
+      name: dist_slow_atr
+    right:
+      kind: param
+      name: pullback_atr
+long_exit:
+  kind: binary
+  op: '<'
+  left:
+    kind: ref
+    name: ema_fast
+  right:
+    kind: ref
+    name: ema_slow
+short_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: binary
+      op: and
+      left:
+        kind: binary
+        op: and
+        left:
+          kind: binary
+          op: and
+          left:
+            kind: binary
+            op: and
+            left:
+              kind: ref
+              name: active_session
+            right:
+              kind: binary
+              op: '<'
+              left:
+                kind: ref
+                name: trend_dir
+              right:
+                kind: literal
+                value: 0.0
+          right:
+            kind: binary
+            op: '<'
+            left:
+              kind: series
+              field: close
+            right:
+              kind: ref
+              name: session_vwap
+        right:
+          kind: binary
+          op: '<'
+          left:
+            kind: ref
+            name: h1_bull
+          right:
+            kind: literal
+            value: 0.5
+      right:
+        kind: binary
+        op: '<'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: pdh
+    right:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: rsi_fast
+      right:
+        kind: param
+        name: rsi_ob
+  right:
+    kind: binary
+    op: '>='
+    left:
+      kind: ref
+      name: dist_slow_atr
+    right:
+      kind: ref
+      name: neg_pullback_atr
+short_exit:
+  kind: binary
+  op: '>'
+  left:
+    kind: ref
+    name: ema_fast
+  right:
+    kind: ref
+    name: ema_slow
+plots:
+  EMA Fast:
+    kind: ref
+    name: ema_fast
+  EMA Slow:
+    kind: ref
+    name: ema_slow
+  Session VWAP:
+    kind: ref
+    name: session_vwap
+  Prior Day High:
+    kind: ref
+    name: pdh
+  Prior Day Low:
+    kind: ref
+    name: pdl
+risk:
+  stop_loss_atr_mult: 2.0
+  take_profit_atr_mult: 3.0
+  atr_length: 14
+  position_size_pct: 1.0
+  allow_short: true
+  reverse_on_opposite: true
+  intrabar_fill_policy: conservative
+session:
+  timezone: America/New_York
+  rth_only: true
+  rth_start: '09:30'
+  rth_end: '16:00'
+  entry_start: '09:35'
+  entry_end: '15:30'
+  flatten_eod: true
+  flatten_minutes_before_close: 10
+costs:
+  commission_per_share: 0.0
+  commission_bps: 0.0
+  slippage_bps: 1.0
+  min_commission: 0.0
+tags:
+  - intraday
+  - 5m
+  - ema
+  - pullback
+  - vwap
+  - prior_day_levels
+  - mtf
+  - rsi
+  - qqq
+  - spy
+metadata:
+  archetype: ema_pullback_trend
+  uses_indicators:
+    - vwap_stdev_bands
+    - prior_day_levels
+    - ema_pullback_trend
+    - mtf_trend_alignment
+    - rsi_pullback
+    - intraday_session_phase
+  roles_combined:
+    - location
+    - trend
+    - oscillator
+    - session

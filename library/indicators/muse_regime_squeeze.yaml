@@ -434,4 +434,20 @@ tags:
 - ker
 - regime
 - volatility
-metadata: {}
+metadata:
+  role: volatility
+  timeframes:
+    - 5m
+    - 1h
+    - 4h
+    - 1d
+  outputs:
+    sqz_on: TTM Squeeze flag (1.0 when Bollinger Bands are inside Keltner Channels, else 0.0)
+    mom: Linear regression momentum oscillator around Donchian/SMA midpoint
+    mom_norm: Momentum normalized by rolling True Range SMA
+    chop: Choppiness Index in [0, 100] (higher = range-bound chop, lower = directional trend)
+    er: Kaufman Efficiency Ratio in [0, 1] (higher = cleaner directional path)
+  pair_with:
+    - location
+    - trend
+  notes: Composite volatility compression and trend-efficiency block combining TTM Squeeze, LinReg momentum, CHOP, and KER.

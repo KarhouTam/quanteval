@@ -1,0 +1,234 @@
+schema_version: '2.0'
+kind: indicator
+name: intraday_momentum_returns
+description: Gao et al. (2018) first-30m intraday momentum return strictly gated against
+  prior-day leakage plus Baltussen et al. (2021) prior-close and open-to-now returns.
+overlay: false
+params:
+  early_minute:
+    type: int
+    default: 25
+    min: 5.0
+    max: 120.0
+    step: 1.0
+    description: Session minute capturing the opening momentum bar (25 for 09:55-10:00
+      on 5m; 29 for 09:59-10:00 on 1m)
+lets:
+  prev_close:
+    kind: mtf
+    timeframe: 1d
+    expr:
+      kind: series
+      field: close
+  day_open:
+    kind: indicator
+    name: session_open
+    args:
+      source:
+        kind: series
+        field: open
+  safe_prev_close:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: prev_close
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: prev_close
+  safe_day_open:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: day_open
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: day_open
+  ret_prev:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: prev_close
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: '-'
+      left:
+        kind: binary
+        op: /
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: safe_prev_close
+      right:
+        kind: literal
+        value: 1.0
+  ret_open:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: day_open
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: '-'
+      left:
+        kind: binary
+        op: /
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: safe_day_open
+      right:
+        kind: literal
+        value: 1.0
+  early_raw:
+    kind: indicator
+    name: valuewhen
+    args:
+      cond:
+        kind: binary
+        op: ==
+        left:
+          kind: series
+          field: session_minute
+        right:
+          kind: param
+          name: early_minute
+      source:
+        kind: ref
+        name: ret_prev
+      occurrence: 0
+  after_early:
+    kind: binary
+    op: '>='
+    left:
+      kind: series
+      field: session_minute
+    right:
+      kind: param
+      name: early_minute
+  early_valid:
+    kind: binary
+    op: or
+    left:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: early_raw
+      right:
+        kind: literal
+        value: 0.0
+    right:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: early_raw
+      right:
+        kind: literal
+        value: 0.0
+outputs:
+  ret_from_prev_close:
+    kind: ref
+    name: ret_prev
+  ret_from_open:
+    kind: ref
+    name: ret_open
+  first_30m_ret:
+    kind: ternary
+    cond:
+      kind: binary
+      op: and
+      left:
+        kind: ref
+        name: after_early
+      right:
+        kind: ref
+        name: early_valid
+    if_true:
+      kind: ref
+      name: early_raw
+    if_false:
+      kind: literal
+      value: 0.0
+  first_30m_ready:
+    kind: ternary
+    cond:
+      kind: binary
+      op: and
+      left:
+        kind: ref
+        name: after_early
+      right:
+        kind: ref
+        name: early_valid
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+tags:
+- trend
+- momentum
+- returns
+- power_hour
+- intraday
+- us_equities
+metadata:
+  role: trend
+  timeframes:
+  - 1m
+  - 5m
+  outputs:
+    ret_from_prev_close: Intraday decimal return from strictly causal prior-day close
+    ret_from_open: Intraday decimal return from current session open
+    first_30m_ret: Prior-close-to-early_minute return, gated to 0.0 before early_minute
+    first_30m_ready: 1.0 once early_minute bar has closed with valid prior close,
+      else 0.0
+  pair_with:
+  - location
+  - volatility
+  - session
+  notes: Implements Gao et al. (2018) first-30m return and Baltussen et al. (2021)
+    prior-close return with strict session_minute >= early_minute gating so yesterday
+    never leaks before 10:00 ET. Late-day trading faces 15:50 ET MOC imbalance volatility.

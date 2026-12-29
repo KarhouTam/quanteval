@@ -25,7 +25,7 @@ SeriesField = Literal[
 ]
 
 BinaryOp = Literal['+', '-', '*', '/', '>', '>=', '<', '<=', '==', '!=', 'and', 'or']
-UnaryOp = Literal['-', 'not', 'abs', 'log']
+UnaryOp = Literal['-', 'not', 'abs', 'log', 'sqrt']
 
 
 class LiteralExpr(BaseModel):

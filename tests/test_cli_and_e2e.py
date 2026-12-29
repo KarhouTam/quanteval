@@ -556,3 +556,276 @@ def test_cli_backtest_evaluate_search_pine_ledger_and_report(qqq_5m_bars, spy_5m
     assert html_out.exists()
     assert rep_json['option_overlay']['num_option_trades'] > 0
     assert '<svg' in html_out.read_text(encoding='utf-8')
+
+
+def test_cli_library_list_and_show(tmp_path, monkeypatch):
+    import sys
+
+    from quanteval.dsl import ComponentRegistry
+
+    cli_app_mod = sys.modules['quanteval.cli.app']
+
+    res_all = runner.invoke(app, ['library', 'list', '--json'])
+    assert res_all.exit_code == 0, res_all.output
+    data_all = json.loads(res_all.stdout)
+    assert data_all['count'] >= 7
+    assert data_all['count'] == len(data_all['items'])
+    by_name = {item['name']: item for item in data_all['items']}
+    assert 'vwap_atr_bands' in by_name
+    assert 'qqq_5m_vwap_ema_mtf' in by_name
+    assert by_name['vwap_atr_bands']['kind'] == 'indicator'
+    assert 'basis' in by_name['vwap_atr_bands']['outputs']
+    assert Path(by_name['vwap_atr_bands']['path']).exists()
+    assert by_name['qqq_5m_vwap_ema_mtf']['kind'] == 'strategy'
+    assert 'QQQ' in by_name['qqq_5m_vwap_ema_mtf']['symbols']
+
+    res_vwap = runner.invoke(
+        app, ['library', 'list', '--kind', 'indicator', '--tag', 'VWAP', '--json']
+    )
+    assert res_vwap.exit_code == 0, res_vwap.output
+    data_vwap = json.loads(res_vwap.stdout)
+    assert data_vwap['count'] >= 1
+    assert all(item['kind'] == 'indicator' for item in data_vwap['items'])
+    assert all('vwap' in [t.lower() for t in item['tags']] for item in data_vwap['items'])
+    assert any(item['name'] == 'vwap_atr_bands' for item in data_vwap['items'])
+
+    res_show_ind = runner.invoke(app, ['library', 'show', 'vwap_atr_bands', '--json'])
+    assert res_show_ind.exit_code == 0, res_show_ind.output
+    ind_json = json.loads(res_show_ind.stdout)
+    assert ind_json['name'] == 'vwap_atr_bands'
+    assert ind_json['kind'] == 'indicator'
+    assert 'atr_len' in ind_json['params']
+    assert ind_json['params']['atr_len']['default'] == 14
+    assert set(ind_json['outputs'].keys()) == {'basis', 'upper', 'lower'}
+    assert Path(ind_json['path']).exists()
+    assert 'vwap_atr_bands' in ind_json['yaml_snippet']
+    assert "indicator_call('vwap_atr_bands'" in ind_json['python_snippet']
+
+    res_show_strat = runner.invoke(app, ['library', 'show', 'qqq_5m_vwap_ema_mtf', '--json'])
+    assert res_show_strat.exit_code == 0, res_show_strat.output
+    strat_json = json.loads(res_show_strat.stdout)
+    assert strat_json['name'] == 'qqq_5m_vwap_ema_mtf'
+    assert strat_json['kind'] == 'strategy'
+    assert strat_json['timeframe'] == '5m'
+    assert 'QQQ' in strat_json['symbols']
+    assert 'fast_len' in strat_json['params']
+    assert isinstance(strat_json['uses_indicators'], list)
+    assert isinstance(strat_json['roles_combined'], list)
+    assert 'risk' in strat_json and 'session' in strat_json
+    assert Path(strat_json['path']).exists()
+
+    res_missing = runner.invoke(app, ['library', 'show', 'does_not_exist', '--json'])
+    assert res_missing.exit_code == 1
+    assert 'error' in json.loads(res_missing.stdout)
+
+    res_bad_kind = runner.invoke(app, ['library', 'list', '--kind', 'bogus', '--json'])
+    assert res_bad_kind.exit_code == 1
+    assert 'error' in json.loads(res_bad_kind.stdout)
+
+    custom_lib = tmp_path / 'custom_lib'
+    (custom_lib / 'indicators').mkdir(parents=True)
+    (custom_lib / 'strategies').mkdir(parents=True)
+    temp_ind_yaml = custom_lib / 'indicators' / 'custom_daily_ref.yaml'
+    temp_ind_yaml.write_text(
+        """schema_version: '2.0'
+kind: indicator
+name: custom_daily_ref
+description: Daily prior close level for testing.
+overlay: true
+params:
+  mult:
+    type: float
+    default: 1.0
+    min: 0.5
+    max: 3.0
+    step: 0.5
+    description: Multiplier
+lets:
+  pdc:
+    kind: mtf
+    timeframe: 1d
+    expr:
+      kind: series
+      field: close
+outputs:
+  level:
+    kind: binary
+    op: '*'
+    left:
+      kind: ref
+      name: pdc
+    right:
+      kind: param
+      name: mult
+tags:
+  - custom_tag
+  - levels
+metadata:
+  role: location
+  timeframes:
+    - 1m
+    - 5m
+  outputs:
+    level: Scaled prior day close
+  pair_with:
+    - participation
+  notes: Test indicator note.
+""",
+        encoding='utf-8',
+    )
+    temp_strat_yaml = custom_lib / 'strategies' / 'custom_composed_strat.yaml'
+    temp_strat_yaml.write_text(
+        """schema_version: '2.0'
+kind: strategy
+name: custom_composed_strat
+description: Composed test strategy using custom_daily_ref.
+symbols:
+  - QQQ
+timeframe: 5m
+lets:
+  lvl:
+    kind: indicator
+    name: custom_daily_ref
+    output: level
+    args:
+      mult: 1.0
+long_entry:
+  kind: binary
+  op: '>'
+  left:
+    kind: series
+    field: close
+  right:
+    kind: ref
+    name: lvl
+tags:
+  - breakout
+metadata:
+  archetype: opening_range_breakout
+  uses_indicators:
+    - custom_daily_ref
+  roles_combined:
+    - location
+""",
+        encoding='utf-8',
+    )
+
+    res_role = runner.invoke(
+        app,
+        ['library', 'list', '--library-dir', str(custom_lib), '--role', 'location', '--json'],
+    )
+    assert res_role.exit_code == 0, res_role.output
+    role_json = json.loads(res_role.stdout)
+    assert role_json['count'] == 1
+    assert role_json['items'][0]['name'] == 'custom_daily_ref'
+    assert role_json['items'][0]['role'] == 'location'
+
+    res_arch = runner.invoke(
+        app,
+        [
+            'library',
+            'list',
+            '--library-dir',
+            str(custom_lib),
+            '--kind',
+            'strategy',
+            '--role',
+            'opening_range_breakout',
+            '--tf',
+            '5m',
+            '--json',
+        ],
+    )
+    assert res_arch.exit_code == 0, res_arch.output
+    arch_json = json.loads(res_arch.stdout)
+    assert arch_json['count'] == 1
+    assert arch_json['items'][0]['name'] == 'custom_composed_strat'
+
+    res_custom_show = runner.invoke(
+        app,
+        ['library', 'show', 'custom_daily_ref', '--library-dir', str(custom_lib), '--json'],
+    )
+    assert res_custom_show.exit_code == 0, res_custom_show.output
+    custom_ind_json = json.loads(res_custom_show.stdout)
+    assert custom_ind_json['role'] == 'location'
+    assert custom_ind_json['outputs'] == {'level': 'Scaled prior day close'}
+    assert custom_ind_json['pair_with'] == ['participation']
+    assert custom_ind_json['notes'] == 'Test indicator note.'
+
+    res_custom_strat_show = runner.invoke(
+        app,
+        ['library', 'show', 'custom_composed_strat', '--library-dir', str(custom_lib), '--json'],
+    )
+    assert res_custom_strat_show.exit_code == 0, res_custom_strat_show.output
+    custom_strat_json = json.loads(res_custom_strat_show.stdout)
+    assert custom_strat_json['archetype'] == 'opening_range_breakout'
+    assert custom_strat_json['uses_indicators'] == ['custom_daily_ref']
+    assert custom_strat_json['roles_combined'] == ['location']
+
+    res_table = runner.invoke(app, ['library', 'list', '--library-dir', str(custom_lib)])
+    assert res_table.exit_code == 0, res_table.output
+    assert 'custom_daily_ref' in res_table.stdout
+
+    res_show_text = runner.invoke(
+        app, ['library', 'show', 'custom_daily_ref', '--library-dir', str(custom_lib)]
+    )
+    assert res_show_text.exit_code == 0, res_show_text.output
+    assert 'custom_daily_ref' in res_show_text.stdout
+
+    res_strat_text = runner.invoke(
+        app, ['library', 'show', 'custom_composed_strat', '--library-dir', str(custom_lib)]
+    )
+    assert res_strat_text.exit_code == 0, res_strat_text.output
+    assert 'custom_composed_strat' in res_strat_text.stdout
+
+    custom_reg = ComponentRegistry()
+    custom_reg.load_directory(custom_lib)
+    monkeypatch.setattr(cli_app_mod, 'DEFAULT_REGISTRY', custom_reg)
+    res_val = runner.invoke(app, ['validate', str(temp_strat_yaml), '--json'])
+    assert res_val.exit_code == 0, res_val.output
+    val_json = json.loads(res_val.stdout)
+    assert val_json['valid'] is True
+    assert val_json['mtf_timeframes'] == ['1d']
+
+
+def test_cli_rejects_coarser_data_for_finer_tf_and_timeframe_match(
+    qqq_1d_bars, qqq_5m_bars, tmp_path, monkeypatch
+):
+    from quanteval.cli.app import _timeframe_matches
+
+    assert _timeframe_matches(['unknown_tf', '5m'], '5m') is True
+    assert _timeframe_matches(['unknown_tf'], '5m') is False
+
+    daily_pq = tmp_path / 'qqq_1d.parquet'
+    qqq_1d_bars.to_parquet(daily_pq)
+    strat_yaml = LIBRARY_DIR / 'strategies' / 'qqq_5m_vwap_ema_mtf.yaml'
+    res = runner.invoke(
+        app,
+        ['backtest', str(strat_yaml), '--tf', '5m', '--data', str(daily_pq), '--json'],
+    )
+    assert res.exit_code == 1
+    assert 'coarser' in json.loads(res.stdout)['error'].lower()
+
+    seen_refresh: list[bool] = []
+
+    def fake_load_bars(self, symbol, timeframe, **kwargs):
+        seen_refresh.append(bool(kwargs.get('refresh', False)))
+        return qqq_5m_bars
+
+    monkeypatch.setattr(DataCatalog, 'load_bars', fake_load_bars)
+    res_refresh = runner.invoke(
+        app,
+        ['backtest', str(strat_yaml), '--provider', 'alpaca', '--refresh', '--json'],
+    )
+    assert res_refresh.exit_code == 0, res_refresh.output
+    assert seen_refresh == [True]
+
+    for cmd in (
+        ['evaluate', '--help'],
+        ['search', '--help'],
+        ['pine', 'verify-parity', '--help'],
+        ['report', '--help'],
+    ):
+        res_help = runner.invoke(app, cmd)
+        assert res_help.exit_code == 0
+        assert '--refresh' in res_help.stdout

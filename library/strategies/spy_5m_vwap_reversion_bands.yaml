@@ -1,0 +1,245 @@
+schema_version: '2.0'
+kind: strategy
+name: spy_5m_vwap_reversion_bands
+description: 5m SPY/QQQ balanced-day VWAP standard-deviation mean reversion gated by session phase, ADX regime, and fast RSI pullback timing with ATR SL and EOD flatten.
+symbols:
+  - SPY
+  - QQQ
+timeframe: 5m
+params:
+  adx_len:
+    type: int
+    default: 14
+    min: 5
+    max: 40
+    step: 1
+    description: Wilder ADX lookback length for trend-intensity filter
+  max_adx:
+    type: float
+    default: 35.0
+    min: 15.0
+    max: 55.0
+    step: 2.5
+    description: Maximum ADX threshold permitting balanced-day VWAP fades
+  entry_z:
+    type: float
+    default: 1.5
+    min: 0.75
+    max: 3.0
+    step: 0.25
+    description: Minimum absolute VWAP z-score distance required for reversion entry
+  rsi_fast_len:
+    type: int
+    default: 2
+    min: 2
+    max: 7
+    step: 1
+    description: Fast RSI lookback length for exhaustion timing
+  rsi_os:
+    type: float
+    default: 20.0
+    min: 5.0
+    max: 40.0
+    step: 5.0
+    description: Fast RSI oversold threshold for long fades
+  rsi_ob:
+    type: float
+    default: 80.0
+    min: 60.0
+    max: 95.0
+    step: 5.0
+    description: Fast RSI overbought threshold for short fades
+lets:
+  session_vwap:
+    kind: indicator
+    name: vwap_stdev_bands
+    output: vwap
+    args: {}
+  vwap_upper_1s:
+    kind: indicator
+    name: vwap_stdev_bands
+    output: upper_1s
+    args: {}
+  vwap_lower_1s:
+    kind: indicator
+    name: vwap_stdev_bands
+    output: lower_1s
+    args: {}
+  vwap_z:
+    kind: indicator
+    name: vwap_stdev_bands
+    output: zscore
+    args: {}
+  adx_val:
+    kind: indicator
+    name: intraday_trend_regime
+    output: adx
+    args:
+      adx_len:
+        kind: param
+        name: adx_len
+  rsi_fast:
+    kind: indicator
+    name: rsi_pullback
+    output: rsi_fast
+    args:
+      fast_len:
+        kind: param
+        name: rsi_fast_len
+  is_open_drive:
+    kind: indicator
+    name: intraday_session_phase
+    output: is_open_drive
+    args: {}
+  neg_entry_z:
+    kind: unary
+    op: '-'
+    operand:
+      kind: param
+      name: entry_z
+  balance_regime:
+    kind: binary
+    op: and
+    left:
+      kind: binary
+      op: '<'
+      left:
+        kind: ref
+        name: is_open_drive
+      right:
+        kind: literal
+        value: 0.5
+    right:
+      kind: binary
+      op: '<'
+      left:
+        kind: ref
+        name: adx_val
+      right:
+        kind: param
+        name: max_adx
+long_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: ref
+      name: balance_regime
+    right:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: vwap_z
+      right:
+        kind: ref
+        name: neg_entry_z
+  right:
+    kind: binary
+    op: '<'
+    left:
+      kind: ref
+      name: rsi_fast
+    right:
+      kind: param
+      name: rsi_os
+long_exit:
+  kind: binary
+  op: '>='
+  left:
+    kind: ref
+    name: vwap_z
+  right:
+    kind: literal
+    value: 0.0
+short_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: ref
+      name: balance_regime
+    right:
+      kind: binary
+      op: '>='
+      left:
+        kind: ref
+        name: vwap_z
+      right:
+        kind: param
+        name: entry_z
+  right:
+    kind: binary
+    op: '>'
+    left:
+      kind: ref
+      name: rsi_fast
+    right:
+      kind: param
+      name: rsi_ob
+short_exit:
+  kind: binary
+  op: '<='
+  left:
+    kind: ref
+    name: vwap_z
+  right:
+    kind: literal
+    value: 0.0
+plots:
+  Session VWAP:
+    kind: ref
+    name: session_vwap
+  VWAP +1s:
+    kind: ref
+    name: vwap_upper_1s
+  VWAP -1s:
+    kind: ref
+    name: vwap_lower_1s
+risk:
+  stop_loss_atr_mult: 2.0
+  atr_length: 14
+  position_size_pct: 1.0
+  allow_short: true
+  reverse_on_opposite: true
+  intrabar_fill_policy: conservative
+session:
+  timezone: America/New_York
+  rth_only: true
+  rth_start: '09:30'
+  rth_end: '16:00'
+  entry_start: '09:35'
+  entry_end: '15:30'
+  flatten_eod: true
+  flatten_minutes_before_close: 10
+costs:
+  commission_per_share: 0.0
+  commission_bps: 0.0
+  slippage_bps: 1.0
+  min_commission: 0.0
+tags:
+  - intraday
+  - 5m
+  - vwap
+  - mean_reversion
+  - bands
+  - adx
+  - rsi
+  - spy
+  - qqq
+metadata:
+  archetype: vwap_mean_reversion
+  uses_indicators:
+    - vwap_stdev_bands
+    - intraday_trend_regime
+    - rsi_pullback
+    - intraday_session_phase
+  roles_combined:
+    - location
+    - trend
+    - oscillator
+    - session

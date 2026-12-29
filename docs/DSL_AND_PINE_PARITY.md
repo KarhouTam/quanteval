@@ -69,13 +69,23 @@ Every `Expr` is a Pydantic discriminated union on `kind`:
 | `ParamRefExpr` | `'param'` | Reference to `spec.params[name]` |
 | `SeriesExpr` | `'series'` | Built-in OHLCV or session series |
 | `RefExpr` | `'ref'` | Reference to an earlier `spec.lets[name]` binding |
-| `UnaryExpr` | `'unary'` | `-`, `not`, `abs`, `log` |
+| `UnaryExpr` | `'unary'` | `-`, `not`, `abs`, `log`, `sqrt` |
 | `BinaryExpr` | `'binary'` | `+`, `-`, `*`, `/`, `>`, `>=`, `<`, `<=`, `==`, `!=`, `and`, `or` |
 | `TernaryExpr` | `'ternary'` | Conditional `cond ? if_true : if_false` |
 | `IndicatorCallExpr` | `'indicator'` | Built-in `ta.*` primitive, embedded/registered `IndicatorSpec`, or custom indicator |
 | `MTFExpr` | `'mtf'` | Strictly causal higher-timeframe evaluation |
 
-Built-in `SeriesField` names (13 total): `open`, `high`, `low`, `close`, `volume`, `hl2`, `hlc3`, `ohlc4`, `bar_index`, `session_minute` (minutes since `09:30` ET), `is_rth`, `is_first_bar`, `is_last_bar`.
+Built-in `SeriesField` names (13 total): `open`, `high`, `low`, `close`, `volume`, `hl2`, `hlc3`, `ohlc4`, `bar_index`, `session_minute` (minutes since `09:30` ET), `is_rth`, `is_first_bar` (first bar of each `America/New_York` trading day), `is_last_bar`.
+
+### Auto-Loaded Library Registry & Transitive Composition
+
+`DEFAULT_REGISTRY` (`ComponentRegistry(auto_load_builtin=True)`) lazily loads all starter specs from `library/indicators/` and `library/strategies/` on first lookup (resolved via `default_library_dir()`, overrideable via `QUANTEVAL_LIBRARY_DIR`, or loaded explicitly via `load_builtin_library(...)`), while freshly instantiated `ComponentRegistry()` instances remain empty for isolated tests.
+
+Strategies and indicators can reference any registered library `IndicatorSpec` directly by name via `kind: indicator` (or `indicator_call(name, output=..., **kwargs)` in Python) without duplicating expression trees:
+
+- **Transitive composition & cycle guard**: `IndicatorSpec`s may call other `IndicatorSpec`s across `DSLEvaluator`, `PineV6Compiler`, and `PyneCoreCompiler`; circular references fail fast with `DSLError` / `CompilationError`.
+- **Transitive MTF discovery & validation**: `StrategySpec.referenced_timeframes(registry=...)` traverses all referenced indicators to discover required HTF feeds automatically (wired into `PyneCoreBackend` and `quanteval validate`) and enforces `mtf.timeframe.minutes > spec.timeframe.minutes`.
+- **Top-level expansion with CSE**: Pure-TA embedded indicators compile to `_ind_<name>(...)` helper functions. Whenever a referenced `IndicatorSpec` contains `MTFExpr` or stateful session/TOD primitives (`session_open`, `session_high`, `session_low`, `session_cumsum`, `opening_range`, `tod_avg`), both `PineV6Compiler` and `PyneCoreCompiler` expand it inline at top-level global scope with call-site common-subexpression elimination (CSE), ensuring `request.security(...)` and `var` / `Persistent` declarations stay at global scope and multi-output calls share one evaluation block.
 
 ## Authoring: Fluent Python Builder, YAML/JSON & JSON Schema
 
@@ -155,9 +165,9 @@ quanteval schema export --out schemas/
 quanteval validate library/strategies/qqq_5m_vwap_ema_mtf.yaml --json
 ```
 
-## Built-in `ta.*` Primitives Reference (38 Primitives)
+## Built-in `ta.*` Primitives Reference (44 Primitives)
 
-All 38 built-in primitives in `src/quanteval/indicators/primitives.py` (`BUILTIN_INDICATORS`) are accessible through `ta.<name>(...)` in Python and `kind: indicator` in YAML/JSON, and compile cleanly to Pine Script v6 and `@pyne`.
+All 44 built-in primitives in `src/quanteval/indicators/primitives.py` (`BUILTIN_INDICATORS`) are accessible through `ta.<name>(...)` in Python and `kind: indicator` in YAML/JSON, and compile cleanly to Pine Script v6 and `@pyne`. Unary `sqrt(operand)` is also available via `quanteval.dsl.sqrt` (`math.sqrt(...)` in Pine v6 and `@pyne`, returning `NaN` for negative inputs).
 
 ### Moving Averages (6)
 
@@ -222,6 +232,17 @@ All 38 built-in primitives in `src/quanteval/indicators/primitives.py` (`BUILTIN
 | `percentile_rank` | `source=close`, `length=20` | single | `ta.percentrank(source, length)` |
 | `linreg` | `source=close`, `length=20`, `offset=0` | single | `ta.linreg(source, length, offset)` |
 
+### Intraday Session & Time-of-Day Primitives (6)
+
+| Primitive | Arguments & Defaults | Outputs | Pine v6 Translation |
+|---|---|---|---|
+| `session_open` | `source=open` | single | `var float _so = na` updated on `barstate.isfirst or timeframe.change("D")` |
+| `session_high` | `source=high` | single | `var float _sh = na` daily-resetting running `math.max` |
+| `session_low` | `source=low` | single | `var float _sl = na` daily-resetting running `math.min` |
+| `session_cumsum` | `source` | single | `var float _sc = 0.0` daily-resetting cumulative sum (`nz(source, 0.0)`) |
+| `opening_range` | `minutes=15` | `high`*, `low`, `mid`, `width`, `ready` | Daily-resetting `var` high/low across `0 <= session_minute < minutes` (frozen once `session_minute >= minutes`; `ready` is `1.0`/`0.0`) |
+| `tod_avg` | `source`, `days=14` | single | Per-call-site `var map<int, array<float>>` keyed by rounded `session_minute`; returns `array.avg` of strictly prior `days` observations (`na` during warmup), then appends today's finite value |
+
 \* Asterisk denotes the default `output` when omitted on multi-output primitives.
 
 ## Pine Script v6 Math Exactness Subtleties
@@ -233,8 +254,9 @@ Many Python TA libraries subtly diverge from TradingView, causing ghost trades d
 3. **Population standard deviation (`ddof=0`)**: Pine `ta.stdev`, `ta.bb`, and `zscore` use population variance (`ddof=0`), NOT pandas' default sample variance (`ddof=1`).
 4. **MACD histogram (`macd - signal`)**: Pine `ta.macd` defines `hist = macd - signal`, NOT the `2 * (macd - signal)` convention used in some Asian charting tools.
 5. **Supertrend sign convention**: `direction == -1` indicates bullish uptrend (trailing lower band active) and `direction == +1` indicates bearish downtrend (trailing upper band active), matching `ta.supertrend`.
-6. **Daily-resetting US/Eastern VWAP**: `vwap` resets cumulative `sum(source * volume) / sum(volume)` at the start of every `America/New_York` trading date, matching intraday TradingView charts.
+6. **Daily-resetting US/Eastern VWAP & causal session boundaries**: `vwap` resets cumulative `sum(source * volume) / sum(volume)` at the start of every `America/New_York` trading date, matching intraday TradingView charts. Likewise, `is_first_bar` is `True` on the first bar of *every* `America/New_York` trading day across all runtimes (`barstate.isfirst or timeframe.change("D")` in Pine v6; `barstate.isfirst or bool(nz(timeframe.change('D'), False))` in PyneCore), and all 6 session/TOD primitives share this exact daily boundary. For strictly causal parity without an exchange early-close holiday calendar, `is_last_bar` uses the wall-clock `rth_end` cutoff (`[rth_end - tf, rth_end)` on intraday timeframes; `True` on daily bars) and `SessionConfig.flatten_eod` triggers at `rth_end - flatten_minutes_before_close` (regular US RTH close; shortened half-day sessions do not trigger early flatten).
 7. **US RTH `09:30` ET bar anchoring**: Intraday `1h` bars open at `09:30, 10:30, 11:30, 12:30, 13:30, 14:30, 15:30` ET (7 bars/day) and `4h` bars open at `09:30` (09:30–13:30) and `13:30` (13:30–16:00) ET (2 bars/day), anchored to wall-clock `America/New_York` time across DST transitions so HTF candles align with NASDAQ/NYSE TradingView charts.
+8. **Half-day-safe zero-lookahead `tod_avg`**: `tod_avg(source, days)` keys its rolling ring buffers by rounded `America/New_York` `session_minute` and reads the mean of strictly prior days *before* appending today's finite value. Shortened US half-days (`09:30–13:00` ET) update only morning buckets (`0..205`) without shifting or corrupting afternoon buckets (`210..385`).
 
 ## Non-Repainting Multi-Timeframe (MTF) Semantics
 

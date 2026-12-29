@@ -1,0 +1,210 @@
+schema_version: '2.0'
+kind: indicator
+name: opening_range_levels
+description: Timeframe-agnostic US RTH Opening Range (5m/15m/30m) anchored at 09:30
+  ET with daily-ATR normalized width, readiness flag, and breakout direction.
+overlay: true
+params:
+  or_minutes:
+    type: int
+    default: 15
+    min: 5.0
+    max: 60.0
+    step: 5.0
+    description: Opening range duration in minutes starting at 09:30 ET
+  daily_atr_len:
+    type: int
+    default: 14
+    min: 5.0
+    max: 50.0
+    step: 1.0
+    description: Prior-day daily Wilder ATR lookback for width normalization
+lets:
+  or_high_val:
+    kind: indicator
+    name: opening_range
+    args:
+      minutes:
+        kind: param
+        name: or_minutes
+    output: high
+  or_low_val:
+    kind: indicator
+    name: opening_range
+    args:
+      minutes:
+        kind: param
+        name: or_minutes
+    output: low
+  or_mid_val:
+    kind: indicator
+    name: opening_range
+    args:
+      minutes:
+        kind: param
+        name: or_minutes
+    output: mid
+  or_width_val:
+    kind: indicator
+    name: opening_range
+    args:
+      minutes:
+        kind: param
+        name: or_minutes
+    output: width
+  or_ready_val:
+    kind: indicator
+    name: opening_range
+    args:
+      minutes:
+        kind: param
+        name: or_minutes
+    output: ready
+  daily_atr_val:
+    kind: mtf
+    timeframe: 1d
+    expr:
+      kind: indicator
+      name: atr
+      args:
+        length:
+          kind: param
+          name: daily_atr_len
+  safe_daily_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: daily_atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: daily_atr_val
+outputs:
+  or_high:
+    kind: ref
+    name: or_high_val
+  or_low:
+    kind: ref
+    name: or_low_val
+  or_mid:
+    kind: ref
+    name: or_mid_val
+  or_width:
+    kind: ref
+    name: or_width_val
+  or_width_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: daily_atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: /
+      left:
+        kind: ref
+        name: or_width_val
+      right:
+        kind: ref
+        name: safe_daily_atr
+  ready:
+    kind: ref
+    name: or_ready_val
+  breakout_dir:
+    kind: ternary
+    cond:
+      kind: binary
+      op: and
+      left:
+        kind: binary
+        op: '>'
+        left:
+          kind: ref
+          name: or_ready_val
+        right:
+          kind: literal
+          value: 0.5
+      right:
+        kind: binary
+        op: '>'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: or_high_val
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ternary
+      cond:
+        kind: binary
+        op: and
+        left:
+          kind: binary
+          op: '>'
+          left:
+            kind: ref
+            name: or_ready_val
+          right:
+            kind: literal
+            value: 0.5
+        right:
+          kind: binary
+          op: <
+          left:
+            kind: series
+            field: close
+          right:
+            kind: ref
+            name: or_low_val
+      if_true:
+        kind: literal
+        value: -1.0
+      if_false:
+        kind: literal
+        value: 0.0
+tags:
+- location
+- opening_range
+- orb
+- breakout
+- intraday
+- us_equities
+metadata:
+  role: location
+  timeframes:
+  - 1m
+  - 5m
+  outputs:
+    or_high: Opening range high frozen once session_minute >= or_minutes
+    or_low: Opening range low frozen once session_minute >= or_minutes
+    or_mid: Opening range midpoint (or_high + or_low) / 2
+    or_width: Opening range height (or_high - or_low)
+    or_width_atr: Opening range width normalized by prior-day daily ATR
+    ready: 1.0 once opening range window is complete, else 0.0
+    breakout_dir: +1.0 above or_high, -1.0 below or_low when ready, else 0.0
+  pair_with:
+  - participation
+  - volatility
+  - session
+  notes: Timeframe-agnostic across 1m and 5m. Raw 5m ORB targets high-RVOL Stocks
+    in Play; for QQQ/SPY, prefer 15m-30m ranges qualified with tod_rvol, vwap_stdev_bands,
+    and intraday_range_exhaustion.

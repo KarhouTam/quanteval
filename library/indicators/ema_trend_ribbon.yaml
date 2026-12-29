@@ -80,3 +80,22 @@ tags:
   - ema
   - ribbon
   - us_equities
+metadata:
+  role: trend
+  timeframes:
+    - 1m
+    - 5m
+    - 1h
+    - 4h
+    - 1d
+  outputs:
+    fast: Fast EMA line (default 8)
+    mid: Medium EMA line (default 21)
+    slow: Slow EMA line (default 55)
+    spread: Raw fast minus slow EMA spread in price units
+  pair_with:
+    - location
+    - oscillator
+    - volatility
+    - session
+  notes: Three-tier 8/21/55 EMA ribbon; spread is in raw price units, so prefer ema_pullback_trend when ATR-normalized cross-symbol scaling is needed.

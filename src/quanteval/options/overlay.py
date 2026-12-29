@@ -521,7 +521,11 @@ def _compute_option_summary(
 
     downside = np.minimum(excess, 0.0)
     downside_dev = math.sqrt(float(np.mean(downside * downside))) if n_bars > 0 else 0.0
-    sortino_ratio = (excess_mean / downside_dev * ann_sqrt) if downside_dev > 1e-12 else 0.0
+    sortino_ratio = (
+        (excess_mean / downside_dev * ann_sqrt)
+        if (excess_std > 1e-12 and downside_dev > 1e-12)
+        else 0.0
+    )
 
     max_dd, max_dd_bars, max_dd_hours = _compute_drawdown_stats(
         equity_curve, initial_capital, timeframe

@@ -15,15 +15,23 @@ from rich.console import Console
 from rich.table import Table
 
 from quanteval.data import (
+    AlpacaProvider,
     DataCatalog,
+    infer_bar_minutes,
     infer_timeframe,
     load_ohlcv_file,
     resample_bars,
 )
 from quanteval.data.providers import slice_ohlcv_frame
-from quanteval.dsl import IndicatorSpec, StrategySpec, export_json_schemas
+from quanteval.dsl import (
+    DEFAULT_REGISTRY,
+    ComponentRegistry,
+    IndicatorSpec,
+    StrategySpec,
+    export_json_schemas,
+)
 from quanteval.engine import FastBacktestEngine
-from quanteval.exceptions import DSLError, QuantEvalError
+from quanteval.exceptions import DataError, DSLError, QuantEvalError
 from quanteval.options import BlackScholesOptionOverlay
 from quanteval.pine import (
     PineV6Compiler,
@@ -59,11 +67,15 @@ data_app = typer.Typer(help='Fetch, import, resample, and inspect US market OHLC
 schema_app = typer.Typer(help='Export JSON Schemas for DSL specifications.')
 pine_app = typer.Typer(help='Compile DSL specs to Pine Script v6 / @pyne and verify parity.')
 ledger_app = typer.Typer(help='Query, inspect, and diagnose the RSI experiment ledger.')
+library_app = typer.Typer(
+    help='Browse and inspect composable indicator and strategy library specs.'
+)
 
 app.add_typer(data_app, name='data')
 app.add_typer(schema_app, name='schema')
 app.add_typer(pine_app, name='pine')
 app.add_typer(ledger_app, name='ledger')
+app.add_typer(library_app, name='library')
 
 
 class _ConfiguredOptionOverlay(BlackScholesOptionOverlay):
@@ -149,13 +161,19 @@ def _load_bars(
     start: str | None,
     end: str | None,
     rth_only: bool = True,
+    refresh: bool = False,
 ) -> pd.DataFrame:
     if data_path is not None:
         df = load_ohlcv_file(data_path)
         if start is not None or end is not None:
             df = slice_ohlcv_frame(df, start=start, end=end)
-        inferred = infer_timeframe(df)
-        if inferred is not None and inferred.minutes < timeframe.minutes:
+        inferred_mins = infer_bar_minutes(df)
+        if inferred_mins is not None and inferred_mins > timeframe.minutes + 1e-6:
+            raise DataError(
+                f'Cannot use coarser data (~{inferred_mins:g}m) for finer timeframe '
+                f'{timeframe.value} ({timeframe.minutes}m)'
+            )
+        if inferred_mins is not None and inferred_mins < timeframe.minutes - 1e-6:
             df = resample_bars(df, timeframe, rth_only=rth_only)
         return df
 
@@ -166,6 +184,7 @@ def _load_bars(
         start=start,
         end=end,
         provider=provider,
+        refresh=refresh,
         rth_only=rth_only,
     )
 
@@ -205,6 +224,10 @@ def data_fetch(
     start: str | None = typer.Option(None, '--start', help='Inclusive start date/timestamp.'),
     end: str | None = typer.Option(None, '--end', help='Inclusive end date/timestamp.'),
     cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
+    feed: str = typer.Option('sip', '--feed', help='Alpaca market data feed (sip, iex).'),
+    adjustment: str = typer.Option(
+        'split', '--adjustment', help='Alpaca price adjustment (split, all, raw).'
+    ),
     refresh: bool = typer.Option(False, '--refresh/--no-refresh', help='Bypass local cache.'),
     rth_only: bool = typer.Option(True, '--rth-only/--no-rth-only', help='Filter to US RTH.'),
     out: Path | None = typer.Option(None, '--out', help='Optional output Parquet/CSV path.'),
@@ -213,7 +236,19 @@ def data_fetch(
     """Fetch OHLCV bars from a provider and cache them in Parquet."""
     try:
         timeframe = Timeframe.parse(tf)
-        catalog = DataCatalog(cache_dir=cache_dir, default_provider=provider)
+        prov_key = provider.strip().lower()
+        custom_providers: dict[str, Any] = {}
+        if prov_key == 'alpaca':
+            custom_providers['alpaca'] = AlpacaProvider(
+                feed=feed.strip().lower(),
+                adjustment=adjustment.strip().lower(),
+                rth_only=rth_only,
+            )
+        catalog = DataCatalog(
+            cache_dir=cache_dir,
+            providers=custom_providers or None,
+            default_provider=prov_key,
+        )
         df = catalog.load_bars(
             symbol,
             timeframe,
@@ -399,6 +434,312 @@ def schema_export(
     Console().print(f'Exported {len(written)} JSON schemas to {out}')
 
 
+def _load_library_registry(library_dir: Path | None) -> ComponentRegistry:
+    if library_dir is None:
+        return DEFAULT_REGISTRY
+    registry = ComponentRegistry()
+    registry.load_directory(library_dir)
+    return registry
+
+
+def _spec_role(spec: IndicatorSpec | StrategySpec) -> str | None:
+    role = spec.metadata.get('role') or spec.metadata.get('archetype')
+    return str(role) if role is not None else None
+
+
+def _spec_timeframes(spec: IndicatorSpec | StrategySpec) -> list[str]:
+    if isinstance(spec, StrategySpec):
+        return [spec.timeframe.value]
+    raw = spec.metadata.get('timeframes')
+    if isinstance(raw, list):
+        return [str(t) for t in raw]
+    return []
+
+
+def _timeframe_matches(timeframes: list[str], target_tf: str) -> bool:
+    for tf_str in timeframes:
+        try:
+            if Timeframe.parse(tf_str).value == target_tf:
+                return True
+        except (DataError, ValueError):
+            if tf_str.strip().lower() == target_tf:
+                return True
+    return False
+
+
+def _indicator_snippets(spec: IndicatorSpec) -> tuple[str, str]:
+    first_output = next(iter(spec.outputs), None)
+    call_block: dict[str, Any] = {'kind': 'indicator', 'name': spec.name}
+    if first_output is not None:
+        call_block['output'] = first_output
+    if spec.params:
+        call_block['args'] = spec.default_params()
+    let_name = f'{spec.name}_{first_output}' if first_output else spec.name
+    yaml_snippet = yaml.safe_dump({'lets': {let_name: call_block}}, sort_keys=False).strip()
+
+    py_args = [repr(spec.name)]
+    if first_output is not None:
+        py_args.append(f'output={first_output!r}')
+    for pname, pspec in spec.params.items():
+        py_args.append(f'{pname}={pspec.default!r}')
+    python_snippet = f'indicator_call({", ".join(py_args)})'
+    return yaml_snippet, python_snippet
+
+
+def _render_params_table(console: Console, params: dict[str, Any]) -> None:
+    if not params:
+        return
+    table = Table(title='Parameters')
+    for col in ('Name', 'Type', 'Default', 'Min', 'Max', 'Step', 'Description'):
+        table.add_column(col)
+    for pname, pspec in params.items():
+        table.add_row(
+            pname,
+            pspec.type,
+            str(pspec.default),
+            '-' if pspec.min is None else str(pspec.min),
+            '-' if pspec.max is None else str(pspec.max),
+            '-' if pspec.step is None else str(pspec.step),
+            pspec.description,
+        )
+    console.print(table)
+
+
+# ---------------------------------------------------------------------------
+# library subcommands
+# ---------------------------------------------------------------------------
+
+
+@library_app.command('list')
+def library_list(
+    kind: str = typer.Option(
+        'all', '--kind', help='Filter by spec kind: all, indicator, or strategy.'
+    ),
+    role: str | None = typer.Option(
+        None, '--role', help='Filter by indicator role or strategy archetype.'
+    ),
+    tag: str | None = typer.Option(None, '--tag', help='Filter by tag (case-insensitive).'),
+    tf: str | None = typer.Option(
+        None, '--tf', '--timeframe', help='Filter by supported timeframe (1m, 5m, 1h, 4h, 1d).'
+    ),
+    library_dir: Path | None = typer.Option(
+        None, '--library-dir', help='Optional custom library directory.'
+    ),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """List composable indicator and strategy specs from the library."""
+    try:
+        kind_key = kind.strip().lower()
+        if kind_key not in {'all', 'indicator', 'strategy'}:
+            raise QuantEvalError(
+                f"Unsupported kind '{kind}'. Expected 'all', 'indicator', or 'strategy'."
+            )
+        role_filter = role.strip().lower() if role else None
+        tag_filter = tag.strip().lower() if tag else None
+        tf_filter = Timeframe.parse(tf).value if tf else None
+
+        registry = _load_library_registry(library_dir)
+        items: list[dict[str, Any]] = []
+
+        if kind_key in {'all', 'indicator'}:
+            for name in registry.list_indicators():
+                spec = registry.get_indicator(name)
+                item_role = _spec_role(spec)
+                timeframes = _spec_timeframes(spec)
+                if role_filter and (item_role or '').strip().lower() != role_filter:
+                    continue
+                if tag_filter and not any(t.strip().lower() == tag_filter for t in spec.tags):
+                    continue
+                if tf_filter and not _timeframe_matches(timeframes, tf_filter):
+                    continue
+                path = registry.get_indicator_path(name)
+                items.append(
+                    {
+                        'name': spec.name,
+                        'kind': spec.kind,
+                        'role': item_role,
+                        'timeframes': timeframes,
+                        'outputs': list(spec.outputs.keys()),
+                        'tags': list(spec.tags),
+                        'description': spec.description,
+                        'path': str(path) if path is not None else None,
+                    }
+                )
+
+        if kind_key in {'all', 'strategy'}:
+            for name in registry.list_strategies():
+                spec = registry.get_strategy(name)
+                item_role = _spec_role(spec)
+                timeframes = _spec_timeframes(spec)
+                if role_filter and (item_role or '').strip().lower() != role_filter:
+                    continue
+                if tag_filter and not any(t.strip().lower() == tag_filter for t in spec.tags):
+                    continue
+                if tf_filter and not _timeframe_matches(timeframes, tf_filter):
+                    continue
+                path = registry.get_strategy_path(name)
+                items.append(
+                    {
+                        'name': spec.name,
+                        'kind': spec.kind,
+                        'role': item_role,
+                        'timeframes': timeframes,
+                        'symbols': list(spec.symbols),
+                        'tags': list(spec.tags),
+                        'description': spec.description,
+                        'path': str(path) if path is not None else None,
+                    }
+                )
+
+        if json_output:
+            _emit_json({'count': len(items), 'items': items})
+            return
+
+        console = Console()
+        if not items:
+            console.print('No matching library specs found.')
+            return
+        table = Table(title=f'QuantEval Library ({len(items)} specs)')
+        table.add_column('Name', no_wrap=True)
+        for col in ('Kind', 'Role', 'TFs', 'Outputs / Symbols', 'Tags'):
+            table.add_column(col)
+        for item in items:
+            members = item['outputs'] if item['kind'] == 'indicator' else item['symbols']
+            table.add_row(
+                str(item['name']),
+                str(item['kind']),
+                str(item['role'] or '-'),
+                ', '.join(item['timeframes']) or '-',
+                ', '.join(members) or '-',
+                ', '.join(item['tags']) or '-',
+            )
+        console.print(table)
+    except (QuantEvalError, ValidationError, ValueError, yaml.YAMLError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
+@library_app.command('show')
+def library_show(
+    name: str = typer.Argument(..., help='Indicator or strategy name in the library.'),
+    library_dir: Path | None = typer.Option(
+        None, '--library-dir', help='Optional custom library directory.'
+    ),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Inspect a library indicator or strategy spec with parameters, outputs, and snippets."""
+    try:
+        registry = _load_library_registry(library_dir)
+        if registry.has_indicator(name):
+            ind_spec = registry.get_indicator(name)
+            path = registry.get_indicator_path(name)
+            meta_outputs = ind_spec.metadata.get('outputs')
+            output_descs = meta_outputs if isinstance(meta_outputs, dict) else {}
+            outputs = {
+                out_name: str(output_descs.get(out_name, '')) for out_name in ind_spec.outputs
+            }
+            raw_pair = ind_spec.metadata.get('pair_with')
+            pair_with = [str(p) for p in raw_pair] if isinstance(raw_pair, list) else []
+            raw_notes = ind_spec.metadata.get('notes')
+            notes = str(raw_notes) if raw_notes is not None else ''
+            yaml_snippet, python_snippet = _indicator_snippets(ind_spec)
+            payload: dict[str, Any] = {
+                'name': ind_spec.name,
+                'kind': ind_spec.kind,
+                'description': ind_spec.description,
+                'overlay': ind_spec.overlay,
+                'role': ind_spec.metadata.get('role'),
+                'timeframes': _spec_timeframes(ind_spec),
+                'params': {k: v.model_dump(mode='json') for k, v in ind_spec.params.items()},
+                'outputs': outputs,
+                'pair_with': pair_with,
+                'notes': notes,
+                'tags': list(ind_spec.tags),
+                'path': str(path) if path is not None else None,
+                'yaml_snippet': yaml_snippet,
+                'python_snippet': python_snippet,
+            }
+            if json_output:
+                _emit_json(payload)
+                return
+
+            console = Console()
+            console.print(
+                f'[bold]{ind_spec.name}[/bold] (indicator | role={payload["role"] or "-"} | '
+                f'overlay={ind_spec.overlay})'
+            )
+            if ind_spec.description:
+                console.print(ind_spec.description)
+            if payload['timeframes']:
+                console.print(f'Timeframes: {", ".join(payload["timeframes"])}')
+            if payload['tags']:
+                console.print(f'Tags: {", ".join(payload["tags"])}')
+            if payload['path']:
+                console.print(f'Path: {payload["path"]}')
+            _render_params_table(console, ind_spec.params)
+            otable = Table(title='Outputs')
+            otable.add_column('Output')
+            otable.add_column('Description')
+            for out_name, out_desc in outputs.items():
+                otable.add_row(out_name, out_desc)
+            console.print(otable)
+            if pair_with:
+                console.print(f'Pair with roles: {", ".join(pair_with)}')
+            if notes:
+                console.print(f'Notes: {notes}')
+            console.print('Python snippet:\n' + python_snippet)
+            console.print('YAML snippet:\n' + yaml_snippet)
+            return
+
+        if registry.has_strategy(name):
+            strat_spec = registry.get_strategy(name)
+            path = registry.get_strategy_path(name)
+            raw_uses = strat_spec.metadata.get('uses_indicators')
+            uses_indicators = [str(u) for u in raw_uses] if isinstance(raw_uses, list) else []
+            raw_roles = strat_spec.metadata.get('roles_combined')
+            roles_combined = [str(r) for r in raw_roles] if isinstance(raw_roles, list) else []
+            payload = {
+                'name': strat_spec.name,
+                'kind': strat_spec.kind,
+                'description': strat_spec.description,
+                'archetype': strat_spec.metadata.get('archetype'),
+                'symbols': list(strat_spec.symbols),
+                'timeframe': strat_spec.timeframe.value,
+                'params': {k: v.model_dump(mode='json') for k, v in strat_spec.params.items()},
+                'uses_indicators': uses_indicators,
+                'roles_combined': roles_combined,
+                'risk': strat_spec.risk.model_dump(mode='json'),
+                'session': strat_spec.session.model_dump(mode='json'),
+                'tags': list(strat_spec.tags),
+                'path': str(path) if path is not None else None,
+            }
+            if json_output:
+                _emit_json(payload)
+                return
+
+            console = Console()
+            console.print(
+                f'[bold]{strat_spec.name}[/bold] (strategy | '
+                f'archetype={payload["archetype"] or "-"} | '
+                f'tf={strat_spec.timeframe.value} | symbols={", ".join(strat_spec.symbols)})'
+            )
+            if strat_spec.description:
+                console.print(strat_spec.description)
+            if uses_indicators:
+                console.print(f'Uses indicators: {", ".join(uses_indicators)}')
+            if roles_combined:
+                console.print(f'Roles combined: {", ".join(roles_combined)}')
+            if payload['tags']:
+                console.print(f'Tags: {", ".join(payload["tags"])}')
+            if payload['path']:
+                console.print(f'Path: {payload["path"]}')
+            _render_params_table(console, strat_spec.params)
+            return
+
+        _fail(f"Library spec '{name}' not found", json_output=json_output)
+    except (QuantEvalError, ValidationError, ValueError, yaml.YAMLError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
 # ---------------------------------------------------------------------------
 # validate command
 # ---------------------------------------------------------------------------
@@ -426,7 +767,9 @@ def validate_spec(
             'timeframe': spec.timeframe.value,
             'symbols': list(spec.symbols),
             'params': spec.default_params(),
-            'mtf_timeframes': [t.value for t in spec.referenced_timeframes()],
+            'mtf_timeframes': [
+                t.value for t in spec.referenced_timeframes(registry=DEFAULT_REGISTRY)
+            ],
             'has_escape_hatch': spec.escape_hatch is not None,
         }
     else:
@@ -470,6 +813,7 @@ def backtest(
     cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
     start: str | None = typer.Option(None, '--start', help='Start date/timestamp.'),
     end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
+    refresh: bool = typer.Option(False, '--refresh/--no-refresh', help='Bypass local cache.'),
     initial_capital: float = typer.Option(100_000.0, '--initial-capital', help='Starting capital.'),
     options: bool = typer.Option(
         False, '--options/--no-options', help='Run Black-Scholes overlay.'
@@ -496,6 +840,7 @@ def backtest(
             start=start,
             end=end,
             rth_only=spec.session.rth_only,
+            refresh=refresh,
         )
         engine = _make_engine(backend)
         exec_cfg = ExecutionConfig(
@@ -590,6 +935,7 @@ def evaluate(
     cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
     start: str | None = typer.Option(None, '--start', help='Start date/timestamp.'),
     end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
+    refresh: bool = typer.Option(False, '--refresh/--no-refresh', help='Bypass local cache.'),
     parity: bool = typer.Option(
         False, '--parity/--no-parity', help='Verify Fast vs PyneCore parity in Stage 2.'
     ),
@@ -627,6 +973,7 @@ def evaluate(
             start=start,
             end=end,
             rth_only=spec.session.rth_only,
+            refresh=refresh,
         )
 
         sib_sym = (sibling or ('SPY' if sym != 'SPY' else 'QQQ')).strip().upper()
@@ -641,6 +988,7 @@ def evaluate(
                 start=start,
                 end=end,
                 rth_only=spec.session.rth_only,
+                refresh=refresh,
             )
         elif data is None and sibling is not None and sib_sym != sym:
             sib_df = _load_bars(
@@ -652,6 +1000,7 @@ def evaluate(
                 start=start,
                 end=end,
                 rth_only=spec.session.rth_only,
+                refresh=refresh,
             )
 
         exp_ledger = ExperimentLedger(ledger)
@@ -730,6 +1079,7 @@ def search(
     cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
     start: str | None = typer.Option(None, '--start', help='Start date/timestamp.'),
     end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
+    refresh: bool = typer.Option(False, '--refresh/--no-refresh', help='Bypass local cache.'),
     ledger: Path = typer.Option(Path('runs/ledger'), '--ledger', help='Experiment ledger dir.'),
     out_best: Path | None = typer.Option(None, '--out-best', help='Write best spec YAML/JSON.'),
     seed: int = typer.Option(42, '--seed', help='Deterministic random seed.'),
@@ -749,6 +1099,7 @@ def search(
             start=start,
             end=end,
             rth_only=spec.session.rth_only,
+            refresh=refresh,
         )
         exp_ledger = ExperimentLedger(ledger)
         search_engine = SearchEngine(FastBacktestEngine(), ledger=exp_ledger)
@@ -936,6 +1287,7 @@ def pine_verify_parity(
     cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
     start: str | None = typer.Option(None, '--start', help='Start date/timestamp.'),
     end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
+    refresh: bool = typer.Option(False, '--refresh/--no-refresh', help='Bypass local cache.'),
     price_tol_bps: float = typer.Option(20.0, '--price-tol-bps', help='Max fill price diff (bps).'),
     timing_tol_bars: int = typer.Option(1, '--timing-tol-bars', help='Max bar timing offset.'),
     return_tol: float = typer.Option(0.05, '--return-tol', help='Max total return abs diff.'),
@@ -955,6 +1307,7 @@ def pine_verify_parity(
             start=start,
             end=end,
             rth_only=spec.session.rth_only,
+            refresh=refresh,
         )
         fast_result = FastBacktestEngine().run(spec, df, symbol=sym, timeframe=timeframe)
         checker = TradingViewParityChecker()
@@ -1173,6 +1526,7 @@ def report(
     cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
     start: str | None = typer.Option(None, '--start', help='Start date/timestamp.'),
     end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
+    refresh: bool = typer.Option(False, '--refresh/--no-refresh', help='Bypass local cache.'),
     options: bool = typer.Option(False, '--options/--no-options', help='Include option overlay.'),
     option_delta: float = typer.Option(0.60, '--option-delta', help='Target option abs(delta).'),
     option_dte: int = typer.Option(14, '--option-dte', help='Target option DTE in calendar days.'),
@@ -1196,6 +1550,7 @@ def report(
             start=start,
             end=end,
             rth_only=spec.session.rth_only,
+            refresh=refresh,
         )
         engine = _make_engine(backend)
         result = engine.run(spec, df, symbol=sym, timeframe=timeframe)

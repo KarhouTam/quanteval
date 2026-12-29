@@ -6,7 +6,7 @@ QuantEval v2.0 is a Python 3.11+ quantitative research, Recursive Self-Improveme
 
 ## Key Capabilities
 
-- **Composable Pine-Compatible DSL**: Author indicators (`IndicatorSpec`) and strategies (`StrategySpec`) in YAML/JSON or with a fluent Python builder backed by 38 Pine v6-exact `ta.*` primitives, non-repainting multi-timeframe (`mtf`) expressions, and JSON Schema export.
+- **Composable Pine-Compatible DSL**: Author indicators (`IndicatorSpec`) and strategies (`StrategySpec`) in YAML/JSON or with a fluent Python builder backed by 44 Pine v6-exact `ta.*` primitives, auto-loaded `library/` indicator composition, non-repainting multi-timeframe (`mtf`) expressions, and JSON Schema export.
 - **Dual-Backend Hybrid Execution**: Run rapid RSI sweeps on `FastBacktestEngine` (vectorized NumPy/pandas indicators + Pine-faithful bar-by-bar simulator) and verify bit-exact trade parity on `PyneCoreBackend` (real `pynesys-pynecore` runtime, including custom `@pyne` escape hatches).
 - **Deterministic TradingView Pine Script v6 Export**: Compile any `StrategySpec` into a Strategy Tester `strategy(...)` script or an alert/webhook-ready `indicator(...)` script, lint with `PineV6Validator`, and verify trade parity against TradingView's exported List of Trades CSV.
 - **US RTH Market Data Layer**: Fetch and cache `America/New_York` OHLCV bars from `yfinance`, `Alpaca` REST v2, or local Parquet/TradingView CSV files with TradingView-aligned `09:30` ET bar anchoring (`1h`: `09:30..15:30`, `4h`: `09:30` & `13:30`).
@@ -87,6 +87,10 @@ assert parity.passed and PineV6Validator.validate(pine_code).valid
 ### 2. Agent-First CLI Workflow
 
 ```bash
+# Browse & inspect the composable intraday indicator and strategy library
+quanteval library list --kind indicator --role location --json
+quanteval library show vwap_stdev_bands --json
+
 # Export JSON Schemas & validate a starter strategy
 quanteval schema export --out schemas/
 quanteval validate library/strategies/qqq_5m_vwap_ema_mtf.yaml --json
@@ -135,7 +139,7 @@ src/quanteval/
 ├── exceptions.py     # Typed QuantEvalError exception hierarchy
 ├── data/             # yfinance, Alpaca REST v2, local/TV CSV providers, RTH resampler, Parquet cache
 ├── dsl/              # Expr AST, IndicatorSpec, StrategySpec, fluent builder, registry, JSON Schema
-├── indicators/       # 38 Pine v6-exact vectorized ta.* primitives & causal MTF DSLEvaluator
+├── indicators/       # 44 Pine v6-exact vectorized ta.* primitives & causal MTF DSLEvaluator
 ├── engine/           # FastBacktestEngine & timeframe-aware PerformanceSummary metrics
 ├── pine/             # PineV6Compiler, PyneCoreCompiler, PyneCoreBackend, PineV6Validator, ParityChecker
 ├── options/          # Black-Scholes pricing/Greeks, delta-strike solver, BlackScholesOptionOverlay
@@ -150,7 +154,8 @@ library/
 ## Documentation
 
 - [Architecture & Protocols](docs/ARCHITECTURE.md) — Subsystem map, Dual-Backend Hybrid design, and `OptionModel` abstraction.
-- [DSL & Pine Script v6 Parity Reference](docs/DSL_AND_PINE_PARITY.md) — Spec schemas, all 38 `ta.*` primitives, Pine v6 math exactness, non-repainting MTF, and CSV parity verification.
+- [DSL & Pine Script v6 Parity Reference](docs/DSL_AND_PINE_PARITY.md) — Spec schemas, all 44 `ta.*` primitives, Pine v6 math exactness, non-repainting MTF, and CSV parity verification.
+- [Intraday Indicator & Strategy Library](docs/INTRADAY_INDICATOR_LIBRARY.md) — First-principles `QQQ`/`SPY` intraday taxonomy, Tier A/B/C feasibility matrix, orthogonal combination playbook, and full 20-indicator / 9-strategy catalog.
 - [Agent RSI Workflow Playbook](docs/AGENT_RSI_WORKFLOW.md) — Step-by-step loop for hypothesis generation, purged promotion gates, ledger diagnostics, and anti-overfitting discipline.
 - [Repository Agent Guide](AGENTS.md) — Authoritative development commands, invariants, and coding conventions.
 - [Test Suite Guide](tests/AGENTS.md) — Fixtures, mocking policy, and unmocked PyneCore parity test rules.

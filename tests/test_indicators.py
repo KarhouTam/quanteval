@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from quanteval.dsl import (
+    DEFAULT_REGISTRY,
     ComponentRegistry,
     EscapeHatchSpec,
     IndicatorSpec,
@@ -22,6 +25,7 @@ from quanteval.dsl import (
     is_first_bar,
     is_last_bar,
     is_rth,
+    lit,
     log,
     low,
     mtf,
@@ -30,10 +34,11 @@ from quanteval.dsl import (
     param,
     ref,
     session_minute,
+    sqrt,
     ta,
     volume,
 )
-from quanteval.exceptions import DSLError
+from quanteval.exceptions import CompilationError, DSLError
 from quanteval.indicators import (
     BUILTIN_INDICATORS,
     DSLEvaluator,
@@ -77,6 +82,15 @@ from quanteval.indicators import (
     wma,
     zscore,
 )
+from quanteval.indicators.primitives import (
+    opening_range,
+    session_cumsum,
+    session_high,
+    session_low,
+    session_open,
+    tod_avg,
+)
+from quanteval.pine import PineV6Compiler, PineV6Validator, PyneCoreCompiler
 from quanteval.types import US_EASTERN, Timeframe
 
 
@@ -463,3 +477,339 @@ def test_mtf_4h_and_1d_external_htf_zero_leakage(qqq_5m_bars):
     day1_mask = qqq_5m_bars.index.normalize() == day1
     assert mtf_1d[day0_mask].isna().all()
     np.testing.assert_allclose(mtf_1d[day1_mask], daily['close'].iloc[0])
+
+
+def test_unary_sqrt_and_session_primitives(qqq_5m_bars):
+    ev = DSLEvaluator()
+    assert (ev.evaluate_expr(sqrt(lit(9.0)), qqq_5m_bars) == 3.0).all()
+    assert (ev.evaluate_expr(sqrt(lit(0.0)), qqq_5m_bars) == 0.0).all()
+    assert ev.evaluate_expr(sqrt(lit(-1.0)), qqq_5m_bars).isna().all()
+
+    new_names = {
+        'session_open',
+        'session_high',
+        'session_low',
+        'session_cumsum',
+        'opening_range',
+        'tod_avg',
+    }
+    assert new_names.issubset(BUILTIN_INDICATORS.keys())
+    assert len(BUILTIN_INDICATORS) == 44
+
+    dates = qqq_5m_bars.index.normalize()
+    so = session_open(qqq_5m_bars)
+    pd.testing.assert_series_equal(so, ev.evaluate_expr(ta.session_open(), qqq_5m_bars))
+    for _day, grp in qqq_5m_bars.groupby(dates):
+        np.testing.assert_allclose(so.loc[grp.index], grp['open'].iloc[0])
+
+    nan_src = qqq_5m_bars['open'].copy()
+    nan_src.iloc[0] = np.nan
+    so_nan = session_open(qqq_5m_bars, nan_src)
+    day0_mask = dates == dates[0]
+    assert so_nan[day0_mask].isna().all()
+    assert so_nan[~day0_mask].notna().all()
+
+    sh = session_high(qqq_5m_bars)
+    sl = session_low(qqq_5m_bars)
+    pd.testing.assert_series_equal(sh, ev.evaluate_expr(ta.session_high(), qqq_5m_bars))
+    pd.testing.assert_series_equal(sl, ev.evaluate_expr(ta.session_low(), qqq_5m_bars))
+    np.testing.assert_allclose(sh, qqq_5m_bars['high'].groupby(dates).cummax())
+    np.testing.assert_allclose(sl, qqq_5m_bars['low'].groupby(dates).cummin())
+
+    sc = session_cumsum(qqq_5m_bars, qqq_5m_bars['volume'])
+    pd.testing.assert_series_equal(sc, ev.evaluate_expr(ta.session_cumsum(volume), qqq_5m_bars))
+    np.testing.assert_allclose(sc, qqq_5m_bars['volume'].groupby(dates).cumsum())
+    first_bars = dates != pd.Series(dates, index=qqq_5m_bars.index).shift(1)
+    np.testing.assert_allclose(sc[first_bars], qqq_5m_bars['volume'][first_bars])
+
+    vol_with_nan = qqq_5m_bars['volume'].copy()
+    vol_with_nan.iloc[0] = np.nan
+    sc_nan = session_cumsum(qqq_5m_bars, vol_with_nan)
+    assert sc_nan.iloc[0] == 0.0
+    assert sc_nan.iloc[1] == pytest.approx(qqq_5m_bars['volume'].iloc[1])
+
+
+def test_opening_range_timeframe_agnostic(qqq_1m_bars, qqq_5m_bars):
+    ev = DSLEvaluator()
+    for df in (qqq_1m_bars, qqq_5m_bars):
+        res = opening_range(df, minutes=15)
+        assert list(res.keys()) == ['high', 'low', 'mid', 'width', 'ready']
+        pd.testing.assert_series_equal(res['high'], ev.evaluate_expr(ta.opening_range(15), df))
+        pd.testing.assert_series_equal(
+            res['ready'], ev.evaluate_expr(ta.opening_range(15, output='ready'), df)
+        )
+
+        dates = df.index.normalize()
+        mins = (df.index.hour - 9) * 60 + (df.index.minute - 30)
+        for _day, grp in df.groupby(dates):
+            g_mins = mins[df.index.isin(grp.index)]
+            open_mask = (g_mins >= 0) & (g_mins < 15)
+            post_mask = g_mins >= 15
+            open_idx = grp.index[open_mask]
+            post_idx = grp.index[post_mask]
+            expected_hi = grp.loc[open_idx, 'high'].max()
+            expected_lo = grp.loc[open_idx, 'low'].min()
+
+            assert (res['ready'].loc[open_idx] == 0.0).all()
+            assert (res['ready'].loc[post_idx] == 1.0).all()
+            np.testing.assert_allclose(res['high'].loc[post_idx], expected_hi)
+            np.testing.assert_allclose(res['low'].loc[post_idx], expected_lo)
+            np.testing.assert_allclose(res['mid'].loc[post_idx], (expected_hi + expected_lo) * 0.5)
+            np.testing.assert_allclose(res['width'].loc[post_idx], expected_hi - expected_lo)
+
+    late_only = qqq_5m_bars.loc[qqq_5m_bars.index.hour >= 10].iloc[:10]
+    late_res = opening_range(late_only, minutes=15)
+    assert (late_res['ready'] == 0.0).all()
+    assert late_res['high'].isna().all()
+
+
+def test_tod_avg_half_day_and_zero_lookahead(qqq_5m_bars):
+    dates = qqq_5m_bars.index.normalize()
+    unique_days = dates.unique()
+    half_day = unique_days[3]
+    mins = (qqq_5m_bars.index.hour - 9) * 60 + (qqq_5m_bars.index.minute - 30)
+    keep_mask = ~((dates == half_day) & (mins >= 210))
+    df = qqq_5m_bars.loc[keep_mask].copy()
+
+    ev = DSLEvaluator()
+    out = tod_avg(df, df['volume'], days=5)
+    pd.testing.assert_series_equal(out, ev.evaluate_expr(ta.tod_avg(volume, 5), df))
+
+    df_dates = df.index.normalize()
+    df_mins = (df.index.hour - 9) * 60 + (df.index.minute - 30)
+
+    m_morning = df_mins == 15
+    morning_vals = df.loc[m_morning, 'volume']
+    morning_out = out.loc[m_morning]
+    assert morning_out.iloc[:5].isna().all()
+    assert morning_out.iloc[5] == pytest.approx(morning_vals.iloc[:5].mean())
+    assert morning_out.iloc[6] == pytest.approx(morning_vals.iloc[1:6].mean())
+
+    m_afternoon = df_mins == 240
+    afternoon_vals = df.loc[m_afternoon, 'volume']
+    afternoon_out = out.loc[m_afternoon]
+    assert (df_dates[m_afternoon] != half_day).all()
+    assert afternoon_out.iloc[:5].isna().all()
+    assert afternoon_out.iloc[5] == pytest.approx(afternoon_vals.iloc[:5].mean())
+    day5_ts = unique_days[5] + pd.Timedelta(hours=13, minutes=30)
+    day6_ts = unique_days[6] + pd.Timedelta(hours=13, minutes=30)
+    assert np.isnan(out.loc[day5_ts])
+    prior_5_afternoons = [
+        df.loc[unique_days[d] + pd.Timedelta(hours=13, minutes=30), 'volume']
+        for d in (0, 1, 2, 4, 5)
+    ]
+    assert out.loc[day6_ts] == pytest.approx(np.mean(prior_5_afternoons))
+
+    perturb_ts = unique_days[7] + pd.Timedelta(hours=10, minutes=0)
+    next_day_ts = unique_days[8] + pd.Timedelta(hours=10, minutes=0)
+    perturbed = df.copy()
+    perturbed.loc[perturb_ts, 'volume'] *= 100.0
+    perturbed_out = tod_avg(perturbed, perturbed['volume'], days=5)
+
+    pd.testing.assert_series_equal(
+        out.loc[:perturb_ts],
+        perturbed_out.loc[:perturb_ts],
+        check_exact=True,
+    )
+    assert out.loc[next_day_ts] != pytest.approx(perturbed_out.loc[next_day_ts])
+
+
+def test_transitive_indicator_composition_and_cycle_detection(qqq_5m_bars):
+    reg = ComponentRegistry()
+    ind_a = IndicatorSpec(
+        name='base_ema_ind',
+        params={'n': ParamSpec(type='int', default=10, min=2, max=50)},
+        outputs={'val': ta.ema(close, param('n')).build()},
+    )
+    ind_b = IndicatorSpec(
+        name='derived_ema_diff',
+        params={'n': ParamSpec(type='int', default=10, min=2, max=50)},
+        lets={'base': indicator_call('base_ema_ind', n=param('n')).build()},
+        outputs={'diff': (close - ref('base')).build()},
+    )
+    ind_mtf_child = IndicatorSpec(
+        name='mtf_child_hi',
+        outputs={'hi': mtf(Timeframe.D1, high).build()},
+    )
+    ind_mtf_parent = IndicatorSpec(
+        name='mtf_parent_dist',
+        lets={'hi': indicator_call('mtf_child_hi', output='hi').build()},
+        outputs={'dist': (close - ref('hi')).build()},
+    )
+    reg.register_indicator(ind_a)
+    reg.register_indicator(ind_b)
+    reg.register_indicator(ind_mtf_child)
+    reg.register_indicator(ind_mtf_parent)
+
+    ev = DSLEvaluator(registry=reg)
+    res_b = ev.evaluate_indicator(ind_b, qqq_5m_bars)
+    expected = qqq_5m_bars['close'] - ema(qqq_5m_bars['close'], 10)
+    np.testing.assert_allclose(res_b['diff'].dropna(), expected.dropna(), rtol=1e-12)
+
+    pine_b = PineV6Compiler(registry=reg).compile_indicator(ind_b)
+    assert PineV6Validator.validate(pine_b).valid
+    assert '_ind_base_ema_ind(' in pine_b
+
+    pyne_b = PyneCoreCompiler(registry=reg).compile_indicator(ind_b)
+    compile(pyne_b, 'derived_ema_diff.py', 'exec')
+
+    pine_mtf = PineV6Compiler(registry=reg).compile_indicator(ind_mtf_parent)
+    assert PineV6Validator.validate(pine_mtf).valid
+    sec_lines = [line for line in pine_mtf.splitlines() if 'request.security(' in line]
+    assert len(sec_lines) == 1
+    assert not sec_lines[0].startswith(' ')
+
+    pyne_mtf = PyneCoreCompiler(registry=reg).compile_indicator(ind_mtf_parent)
+    compile(pyne_mtf, 'mtf_parent_dist.py', 'exec')
+
+    cyc_a = IndicatorSpec(
+        name='cyc_a',
+        outputs={'v': indicator_call('cyc_b', output='v').build()},
+    )
+    cyc_b = IndicatorSpec(
+        name='cyc_b',
+        outputs={'v': indicator_call('cyc_a', output='v').build()},
+    )
+    reg.register_indicator(cyc_a)
+    reg.register_indicator(cyc_b)
+
+    with pytest.raises(DSLError, match='Circular'):
+        ev.evaluate_indicator(cyc_a, qqq_5m_bars)
+    with pytest.raises(CompilationError, match='Circular'):
+        PineV6Compiler(registry=reg).compile_indicator(cyc_a)
+    with pytest.raises(CompilationError, match='Circular'):
+        PyneCoreCompiler(registry=reg).compile_indicator(cyc_a)
+
+
+def test_vwap_stdev_bands_accuracy_and_flat_bar_safety(qqq_5m_bars):
+    yaml_path = (
+        Path(__file__).resolve().parent.parent / 'library' / 'indicators' / 'vwap_stdev_bands.yaml'
+    )
+    spec = IndicatorSpec.load(yaml_path)
+    out = DSLEvaluator().evaluate_indicator(spec, qqq_5m_bars)
+
+    expected_vwap = vwap(qqq_5m_bars)
+    np.testing.assert_allclose(out['vwap'], expected_vwap, rtol=0.0, atol=1e-10)
+
+    hlc3_s = (qqq_5m_bars['high'] + qqq_5m_bars['low'] + qqq_5m_bars['close']) / 3.0
+    vol_s = qqq_5m_bars['volume']
+    expected_stdev = pd.Series(index=qqq_5m_bars.index, dtype=float)
+    for _day, grp in qqq_5m_bars.groupby(qqq_5m_bars.index.normalize()):
+        p = hlc3_s.loc[grp.index].to_numpy(dtype=float)
+        v = vol_s.loc[grp.index].to_numpy(dtype=float)
+        sd = np.empty(len(p), dtype=float)
+        for i in range(len(p)):
+            w = v[: i + 1]
+            w_sum = float(w.sum())
+            mean_p = float(np.dot(w, p[: i + 1]) / w_sum)
+            sd[i] = float(np.sqrt(np.dot(w, (p[: i + 1] - mean_p) ** 2) / w_sum))
+        expected_stdev.loc[grp.index] = sd
+
+    np.testing.assert_allclose(out['stdev'], expected_stdev, rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(out['upper_1s'], out['vwap'] + out['stdev'], rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(out['lower_1s'], out['vwap'] - out['stdev'], rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(
+        out['upper_2s'], out['vwap'] + 2.0 * out['stdev'], rtol=0.0, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        out['lower_2s'], out['vwap'] - 2.0 * out['stdev'], rtol=0.0, atol=1e-10
+    )
+
+    edge_df = qqq_5m_bars.copy()
+    for pos in (0, 1, 78, 79, 160):
+        px = float(edge_df['close'].iloc[pos])
+        edge_df.iloc[pos, edge_df.columns.get_loc('open')] = px
+        edge_df.iloc[pos, edge_df.columns.get_loc('high')] = px
+        edge_df.iloc[pos, edge_df.columns.get_loc('low')] = px
+        edge_df.iloc[pos, edge_df.columns.get_loc('close')] = px
+    edge_df.iloc[0, edge_df.columns.get_loc('volume')] = 0.0
+    edge_df.iloc[79, edge_df.columns.get_loc('volume')] = 0.0
+
+    edge_out = DSLEvaluator().evaluate_indicator(spec, edge_df)
+    for series in edge_out.values():
+        assert not np.isinf(series.to_numpy(dtype=float)).any()
+    assert np.isfinite(edge_out['stdev']).all()
+    assert (edge_out['stdev'] >= 0.0).all()
+
+
+def test_intraday_library_indicators_flat_and_zero_volume_bars(qqq_5m_bars):
+    expected_names = {
+        'vwap_stdev_bands',
+        'vwap_atr_bands',
+        'prior_day_levels',
+        'overnight_gap',
+        'opening_range_levels',
+        'noise_area_bands',
+        'ema_pullback_trend',
+        'ema_trend_ribbon',
+        'intraday_trend_regime',
+        'intraday_momentum_returns',
+        'mtf_trend_alignment',
+        'volatility_regime',
+        'intraday_range_exhaustion',
+        'muse_regime_squeeze',
+        'tod_rvol',
+        'intraday_volume_pressure',
+        'rsi_pullback',
+        'macd_atr_momentum',
+        'stoch_oscillator',
+        'intraday_session_phase',
+    }
+    valid_roles = {'location', 'trend', 'volatility', 'participation', 'oscillator', 'session'}
+    registered = set(DEFAULT_REGISTRY.list_indicators())
+    assert expected_names.issubset(registered)
+    for name in expected_names:
+        ind_spec = DEFAULT_REGISTRY.get_indicator(name)
+        assert ind_spec.metadata.get('role') in valid_roles
+
+    edge_df = qqq_5m_bars.copy()
+    for pos in (0, 1, 78, 79, 160):
+        px = float(edge_df['close'].iloc[pos])
+        edge_df.iloc[pos, edge_df.columns.get_loc('open')] = px
+        edge_df.iloc[pos, edge_df.columns.get_loc('high')] = px
+        edge_df.iloc[pos, edge_df.columns.get_loc('low')] = px
+        edge_df.iloc[pos, edge_df.columns.get_loc('close')] = px
+    edge_df.iloc[0, edge_df.columns.get_loc('volume')] = 0.0
+    edge_df.iloc[78, edge_df.columns.get_loc('volume')] = 0.0
+    edge_df.iloc[79, edge_df.columns.get_loc('volume')] = 0.0
+
+    ind_dir = Path(__file__).resolve().parent.parent / 'library' / 'indicators'
+    ev = DSLEvaluator()
+
+    vol_out = ev.evaluate_indicator(
+        IndicatorSpec.load(ind_dir / 'intraday_volume_pressure.yaml'), edge_df
+    )
+    for series in vol_out.values():
+        assert not np.isinf(series.to_numpy(dtype=float)).any()
+    delta_ratio = vol_out['session_delta_ratio']
+    assert np.isfinite(delta_ratio).all()
+    assert delta_ratio.between(-1.0, 1.0).all()
+
+    exh_out = ev.evaluate_indicator(
+        IndicatorSpec.load(ind_dir / 'intraday_range_exhaustion.yaml'), edge_df
+    )
+    for series in exh_out.values():
+        assert not np.isinf(series.to_numpy(dtype=float)).any()
+
+
+def test_scalar_arg_rejects_dynamic_series_and_causal_is_last_bar(qqq_5m_bars, qqq_1d_bars):
+    ev = DSLEvaluator()
+    with pytest.raises(DSLError, match='dynamic Series'):
+        ev.evaluate_expr(indicator_call('sma', source=close, length=bar_index), qqq_5m_bars)
+
+    day1 = qqq_5m_bars.index.normalize().unique()[0]
+    half_day_df = qqq_5m_bars[
+        ~((qqq_5m_bars.index.normalize() == day1) & (qqq_5m_bars.index.hour >= 13))
+    ]
+    last_flags = ev.evaluate_expr(is_last_bar, half_day_df, base_timeframe=Timeframe.M5)
+    assert not bool(last_flags.loc[day1 + pd.Timedelta(hours=12, minutes=55)])
+    assert int(last_flags.sum()) == 19
+
+    assert bool(ev.evaluate_expr(is_last_bar, qqq_1d_bars).all())
+
+    eth_row = qqq_5m_bars.iloc[[0]].copy()
+    eth_row.index = pd.DatetimeIndex([day1 + pd.Timedelta(hours=16, minutes=5)], name='timestamp')
+    with_eth = pd.concat([qqq_5m_bars.iloc[:78], eth_row])
+    eth_flags = ev.evaluate_expr(is_last_bar, with_eth, base_timeframe=Timeframe.M5)
+    assert bool(eth_flags.loc[day1 + pd.Timedelta(hours=15, minutes=55)])
+    assert not bool(eth_flags.loc[day1 + pd.Timedelta(hours=16, minutes=5)])

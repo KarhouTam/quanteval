@@ -20,8 +20,8 @@ from quanteval.dsl.expr import (
 )
 from quanteval.dsl.registry import DEFAULT_REGISTRY, ComponentRegistry
 from quanteval.dsl.spec import IndicatorSpec, ParamSpec, StrategySpec
-from quanteval.exceptions import CompilationError
-from quanteval.types import CostConfig, RiskConfig, SessionConfig
+from quanteval.exceptions import CompilationError, DSLError
+from quanteval.types import CostConfig, RiskConfig, SessionConfig, Timeframe
 
 _PINE_RESERVED: frozenset[str] = frozenset(
     {
@@ -93,6 +93,43 @@ _PINE_RESERVED: frozenset[str] = frozenset(
 )
 
 _PINE_VERSION_RE = re.compile(r'^\s*//@version=(\d+)\s*$')
+_SIMPLE_PINE_ATOM_RE = re.compile(r'^(?:[A-Za-z_][A-Za-z0-9_]*|-?\d+(?:\.\d+)?|true|false)$')
+
+_STATEFUL_PRIMITIVES: frozenset[str] = frozenset(
+    {
+        'session_open',
+        'session_high',
+        'session_low',
+        'session_cumsum',
+        'opening_range',
+        'tod_avg',
+    }
+)
+
+
+def _indicator_needs_inline_expansion(
+    ind_name: str,
+    indicators: dict[str, IndicatorSpec],
+    _visiting: set[str] | None = None,
+) -> bool:
+    visiting = set() if _visiting is None else _visiting
+    if ind_name in visiting or ind_name not in indicators:
+        return False
+    visiting.add(ind_name)
+    ind_spec = indicators[ind_name]
+    for expr in (*ind_spec.lets.values(), *ind_spec.outputs.values()):
+        for node in walk_expr(expr):
+            if isinstance(node, MTFExpr):
+                return True
+            if isinstance(node, IndicatorCallExpr):
+                if node.name in _STATEFUL_PRIMITIVES:
+                    return True
+                if node.name in indicators and _indicator_needs_inline_expansion(
+                    node.name, indicators, visiting
+                ):
+                    return True
+    visiting.discard(ind_name)
+    return False
 
 
 def _sanitize_ident(name: str, prefix: str = 'v_') -> str:
@@ -149,6 +186,18 @@ def _emit_escape_hatch_pine(pine_code: str) -> str:
     return f'//@version=6\n{text}\n'
 
 
+def _validate_indicator_call_args(name: str, args: dict[str, Any], ind_spec: IndicatorSpec) -> None:
+    unknown = sorted(set(args) - set(ind_spec.params))
+    if unknown:
+        raise CompilationError(f"Unknown argument(s) {unknown} for indicator '{name}'")
+    for arg_name, val in args.items():
+        if not isinstance(val, (bool, int, float, LiteralExpr, ParamRefExpr)):
+            raise CompilationError(
+                f"Scalar parameter '{arg_name}' for indicator '{name}' cannot receive "
+                f'dynamic expression ({type(val).__name__})'
+            )
+
+
 class _PineExprEmitter:
     """Recursive AST-to-Pine-v6 expression emitter with statement hoisting."""
 
@@ -163,8 +212,13 @@ class _PineExprEmitter:
         registry: ComponentRegistry | None,
         helper_defs: list[str],
         counter: list[int],
+        inline_indicators: set[str] | None = None,
+        inline_cache: dict[tuple[str, tuple[tuple[str, str], ...]], dict[str, str]] | None = None,
+        or_cache: dict[str, dict[str, str]] | None = None,
         inline_refs: bool = False,
         timezone: str = 'America/New_York',
+        base_timeframe: Timeframe | None = None,
+        rth_end: str = '16:00',
     ) -> None:
         self.param_map = param_map
         self.let_map = let_map
@@ -174,8 +228,13 @@ class _PineExprEmitter:
         self.registry = registry
         self.helper_defs = helper_defs
         self.counter = counter
+        self.inline_indicators = set() if inline_indicators is None else inline_indicators
+        self.inline_cache = {} if inline_cache is None else inline_cache
+        self.or_cache = {} if or_cache is None else or_cache
         self.inline_refs = inline_refs
         self.timezone = timezone
+        self.base_timeframe = base_timeframe
+        self.rth_end = rth_end
 
     def _next_id(self) -> int:
         idx = self.counter[0]
@@ -213,6 +272,8 @@ class _PineExprEmitter:
                 return f'math.abs({operand})'
             if expr.op == 'log':
                 return f'math.log({operand})'
+            if expr.op == 'sqrt':
+                return f'math.sqrt({operand})'
             raise CompilationError(f"Unsupported unary operator '{expr.op}'")
 
         if isinstance(expr, BinaryExpr):
@@ -259,9 +320,20 @@ class _PineExprEmitter:
         if field == 'is_rth':
             return f'(not na(time(timeframe.period, "0930-1600", {tz})))'
         if field == 'is_first_bar':
-            return 'barstate.isfirst'
+            return '(barstate.isfirst or timeframe.change("D"))'
         if field == 'is_last_bar':
-            return 'barstate.islast'
+            if self.base_timeframe is Timeframe.D1:
+                return 'true'
+            rth_end_mins = _hhmm_to_minutes(self.rth_end)
+            bar_mins_expr = f'(hour(time, {tz}) * 60 + minute(time, {tz}))'
+            if self.base_timeframe is not None:
+                cutoff = rth_end_mins - self.base_timeframe.minutes
+                return f'(({bar_mins_expr} >= {cutoff}) and ({bar_mins_expr} < {rth_end_mins}))'
+            return (
+                f'(timeframe.isdaily ? true : (({bar_mins_expr} >= '
+                f'({rth_end_mins} - int(timeframe.in_seconds() / 60))) '
+                f'and ({bar_mins_expr} < {rth_end_mins})))'
+            )
         raise CompilationError(f"Unsupported series field '{field}'")
 
     def _emit_mtf(self, expr: MTFExpr, stmts: list[str]) -> str:
@@ -276,8 +348,13 @@ class _PineExprEmitter:
             registry=self.registry,
             helper_defs=self.helper_defs,
             counter=self.counter,
+            inline_indicators=self.inline_indicators,
+            inline_cache={},
+            or_cache={},
             inline_refs=True,
             timezone=self.timezone,
+            base_timeframe=expr.timeframe,
+            rth_end=self.rth_end,
         )
         inner_expr = sub_emitter.emit(expr.expr, inner_stmts)
         if not inner_stmts:
@@ -302,15 +379,92 @@ class _PineExprEmitter:
         )
         return var_name
 
+    def _emit_inline_indicator(
+        self, name: str, args: dict[str, Any], output: str | None, stmts: list[str]
+    ) -> str:
+        ind_spec = self.embedded_indicators[name]
+        _validate_indicator_call_args(name, args, ind_spec)
+        if not ind_spec.outputs:
+            raise CompilationError(f"Indicator '{name}' has no declarative outputs")
+        output_names = list(ind_spec.outputs.keys())
+        target_out = output or output_names[0]
+        if target_out not in output_names:
+            raise CompilationError(
+                f"Indicator '{name}' has no output '{target_out}' (available: {output_names})"
+            )
+
+        resolved_pairs: list[tuple[str, str]] = []
+        for p_name, p_spec in ind_spec.params.items():
+            if p_name in args:
+                val_str = self._emit_arg(args, p_name, None, stmts)
+            else:
+                default_v = p_spec.default
+                val_str = _pine_bool(default_v) if isinstance(default_v, bool) else repr(default_v)
+            resolved_pairs.append((p_name, val_str))
+
+        cache_key = (name, tuple(resolved_pairs))
+        if cache_key in self.inline_cache:
+            return self.inline_cache[cache_key][target_out]
+
+        exp_id = self._next_id()
+        prefix = f'_exp_{exp_id}'
+        sub_param_map: dict[str, str] = {}
+        for p_name, val_str in resolved_pairs:
+            if _SIMPLE_PINE_ATOM_RE.fullmatch(val_str):
+                sub_param_map[p_name] = val_str
+            else:
+                p_var = f'{prefix}_p_{_sanitize_ident(p_name, "p_")}'
+                stmts.append(f'{p_var} = {val_str}')
+                sub_param_map[p_name] = p_var
+
+        sub_let_map: dict[str, str] = {}
+        sub_emitter = _PineExprEmitter(
+            param_map=sub_param_map,
+            let_map=sub_let_map,
+            let_exprs=ind_spec.lets,
+            embedded_indicators=self.embedded_indicators,
+            indicator_fn_map=self.indicator_fn_map,
+            registry=self.registry,
+            helper_defs=self.helper_defs,
+            counter=self.counter,
+            inline_indicators=self.inline_indicators,
+            inline_cache=self.inline_cache,
+            or_cache=self.or_cache,
+            timezone=self.timezone,
+            base_timeframe=self.base_timeframe,
+            rth_end=self.rth_end,
+        )
+
+        for l_name, l_expr in ind_spec.lets.items():
+            l_var = f'{prefix}_l_{_sanitize_ident(l_name, "l_")}'
+            val = sub_emitter.emit(l_expr, stmts)
+            stmts.append(f'{l_var} = {val}')
+            sub_let_map[l_name] = l_var
+
+        out_map: dict[str, str] = {}
+        for o_name, o_expr in ind_spec.outputs.items():
+            o_var = f'{prefix}_o_{_sanitize_ident(o_name, "o_")}'
+            val = sub_emitter.emit(o_expr, stmts)
+            stmts.append(f'{o_var} = {val}')
+            out_map[o_name] = o_var
+
+        self.inline_cache[cache_key] = out_map
+        return out_map[target_out]
+
     def _emit_indicator_call(self, expr: IndicatorCallExpr, stmts: list[str]) -> str:
         name = expr.name
         args = expr.args
         output = expr.output
 
+        # Top-level inline expansion for MTF / stateful IndicatorSpec
+        if name in self.inline_indicators:
+            return self._emit_inline_indicator(name, args, output, stmts)
+
         # Embedded or registered library IndicatorSpec
         if name in self.indicator_fn_map:
             fn_name, param_order, output_names = self.indicator_fn_map[name]
             ind_spec = self.embedded_indicators[name]
+            _validate_indicator_call_args(name, args, ind_spec)
             call_args = []
             for p_name in param_order:
                 if p_name in args:
@@ -576,6 +730,117 @@ class _PineExprEmitter:
             offset = self._emit_arg(args, 'offset', '0', stmts)
             return f'ta.linreg({src}, {length}, {offset})'
 
+        if name == 'session_open':
+            src = self._emit_arg(args, 'source', 'open', stmts)
+            tid = self._next_id()
+            v_so = f'_so_{tid}'
+            v_src = f'_so_src_{tid}'
+            stmts.append(f'var float {v_so} = na')
+            stmts.append(f'{v_src} = {src}')
+            stmts.append('if barstate.isfirst or timeframe.change("D")')
+            stmts.append(f'    {v_so} := {v_src}')
+            return v_so
+
+        if name == 'session_high':
+            src = self._emit_arg(args, 'source', 'high', stmts)
+            tid = self._next_id()
+            v_sh = f'_sh_{tid}'
+            v_src = f'_sh_src_{tid}'
+            stmts.append(f'var float {v_sh} = na')
+            stmts.append(f'{v_src} = {src}')
+            stmts.append(
+                f'{v_sh} := (barstate.isfirst or timeframe.change("D")) ? {v_src} : '
+                f'(na({v_sh}) ? {v_src} : (na({v_src}) ? {v_sh} : math.max({v_sh}, {v_src})))'
+            )
+            return v_sh
+
+        if name == 'session_low':
+            src = self._emit_arg(args, 'source', 'low', stmts)
+            tid = self._next_id()
+            v_sl = f'_sl_{tid}'
+            v_src = f'_sl_src_{tid}'
+            stmts.append(f'var float {v_sl} = na')
+            stmts.append(f'{v_src} = {src}')
+            stmts.append(
+                f'{v_sl} := (barstate.isfirst or timeframe.change("D")) ? {v_src} : '
+                f'(na({v_sl}) ? {v_src} : (na({v_src}) ? {v_sl} : math.min({v_sl}, {v_src})))'
+            )
+            return v_sl
+
+        if name == 'session_cumsum':
+            src = self._emit_arg(args, 'source', None, stmts)
+            tid = self._next_id()
+            v_sc = f'_sc_{tid}'
+            v_src = f'_sc_src_{tid}'
+            stmts.append(f'var float {v_sc} = 0.0')
+            stmts.append(f'{v_src} = nz({src}, 0.0)')
+            stmts.append(
+                f'{v_sc} := (barstate.isfirst or timeframe.change("D")) ? {v_src} : '
+                f'({v_sc} + {v_src})'
+            )
+            return v_sc
+
+        if name == 'opening_range':
+            minutes = self._emit_arg(args, 'minutes', '15', stmts)
+            out_key = output or 'high'
+            if out_key not in {'high', 'low', 'mid', 'width', 'ready'}:
+                raise CompilationError(f"Unknown opening_range output '{out_key}'")
+            if minutes in self.or_cache:
+                return self.or_cache[minutes][out_key]
+            tid = self._next_id()
+            tz = _pine_str(self.timezone)
+            v_hi = f'_or_hi_{tid}'
+            v_lo = f'_or_lo_{tid}'
+            v_has = f'_or_has_{tid}'
+            v_min = f'_or_min_{tid}'
+            v_mid = f'_or_mid_{tid}'
+            v_wid = f'_or_wid_{tid}'
+            v_rdy = f'_or_rdy_{tid}'
+            stmts.append(f'var float {v_hi} = na')
+            stmts.append(f'var float {v_lo} = na')
+            stmts.append(f'var bool {v_has} = false')
+            stmts.append(f'{v_min} = ((hour(time, {tz}) - 9) * 60 + (minute(time, {tz}) - 30))')
+            stmts.append('if barstate.isfirst or timeframe.change("D")')
+            stmts.append(f'    {v_hi} := na')
+            stmts.append(f'    {v_lo} := na')
+            stmts.append(f'    {v_has} := false')
+            stmts.append(f'if {v_min} >= 0 and {v_min} < {minutes}')
+            stmts.append(f'    {v_hi} := {v_has} ? math.max({v_hi}, high) : high')
+            stmts.append(f'    {v_lo} := {v_has} ? math.min({v_lo}, low) : low')
+            stmts.append(f'    {v_has} := true')
+            stmts.append(f'{v_mid} = ({v_hi} + {v_lo}) * 0.5')
+            stmts.append(f'{v_wid} = {v_hi} - {v_lo}')
+            stmts.append(f'{v_rdy} = ({v_min} >= {minutes} and {v_has}) ? 1.0 : 0.0')
+            mapping = {'high': v_hi, 'low': v_lo, 'mid': v_mid, 'width': v_wid, 'ready': v_rdy}
+            self.or_cache[minutes] = mapping
+            return mapping[out_key]
+
+        if name == 'tod_avg':
+            src = self._emit_arg(args, 'source', None, stmts)
+            days = self._emit_arg(args, 'days', '14', stmts)
+            tid = self._next_id()
+            tz = _pine_str(self.timezone)
+            v_buf = f'_tod_buf_{tid}'
+            v_min = f'_tod_min_{tid}'
+            v_src = f'_tod_src_{tid}'
+            v_arr = f'_tod_arr_{tid}'
+            v_out = f'_tod_out_{tid}'
+            stmts.append(f'var map<int, array<float>> {v_buf} = map.new<int, array<float>>()')
+            stmts.append(
+                f'{v_min} = int(math.round(((hour(time, {tz}) - 9) * 60 + (minute(time, {tz}) - 30))))'
+            )
+            stmts.append(f'{v_src} = {src}')
+            stmts.append(f'array<float> {v_arr} = map.get({v_buf}, {v_min})')
+            stmts.append(f'if na({v_arr})')
+            stmts.append(f'    {v_arr} := array.new_float()')
+            stmts.append(f'    map.put({v_buf}, {v_min}, {v_arr})')
+            stmts.append(f'float {v_out} = array.size({v_arr}) >= {days} ? array.avg({v_arr}) : na')
+            stmts.append(f'if not na({v_src})')
+            stmts.append(f'    array.push({v_arr}, {v_src})')
+            stmts.append(f'    if array.size({v_arr}) > {days}')
+            stmts.append(f'        array.shift({v_arr})')
+            return v_out
+
         raise CompilationError(f"Unsupported indicator '{name}' for Pine Script v6 compilation")
 
 
@@ -644,8 +909,8 @@ def _emit_session_lines(session: SessionConfig, is_intraday: bool) -> list[str]:
     return lines
 
 
-def _emit_risk_exit_lines(risk: RiskConfig) -> list[str]:
-    has_risk = any(
+def _risk_has_controls(risk: RiskConfig) -> bool:
+    return any(
         v is not None
         for v in (
             risk.stop_loss_pct,
@@ -656,11 +921,10 @@ def _emit_risk_exit_lines(risk: RiskConfig) -> list[str]:
             risk.trailing_stop_atr_mult,
         )
     )
-    if not has_risk:
-        return []
 
-    lines: list[str] = []
-    uses_atr = any(
+
+def _risk_uses_atr(risk: RiskConfig) -> bool:
+    return any(
         v is not None
         for v in (
             risk.stop_loss_atr_mult,
@@ -668,8 +932,51 @@ def _emit_risk_exit_lines(risk: RiskConfig) -> list[str]:
             risk.trailing_stop_atr_mult,
         )
     )
-    if uses_atr:
-        lines.append(f'_risk_atr = ta.atr({risk.atr_length})')
+
+
+def _emit_pine_entry_bracket_args(risk: RiskConfig, *, is_long: bool) -> list[str]:
+    label = '"Long Exit"' if is_long else '"Short Exit"'
+    entry_id = '"Long"' if is_long else '"Short"'
+    args: list[str] = [label, f'from_entry={entry_id}']
+    if risk.stop_loss_pct is not None:
+        args.append(f'loss=math.round((close * {risk.stop_loss_pct!r}) / syminfo.mintick)')
+    elif risk.stop_loss_atr_mult is not None:
+        args.append(f'loss=math.round((_risk_atr * {risk.stop_loss_atr_mult!r}) / syminfo.mintick)')
+    if risk.take_profit_pct is not None:
+        args.append(f'profit=math.round((close * {risk.take_profit_pct!r}) / syminfo.mintick)')
+    elif risk.take_profit_atr_mult is not None:
+        args.append(
+            f'profit=math.round((_risk_atr * {risk.take_profit_atr_mult!r}) / syminfo.mintick)'
+        )
+    if risk.trailing_stop_pct is not None:
+        args.append('trail_points=0')
+        args.append(
+            f'trail_offset=math.round((close * {risk.trailing_stop_pct!r}) / syminfo.mintick)'
+        )
+    elif risk.trailing_stop_atr_mult is not None:
+        args.append('trail_points=0')
+        args.append(
+            f'trail_offset=math.round((_risk_atr * {risk.trailing_stop_atr_mult!r}) '
+            f'/ syminfo.mintick)'
+        )
+    args.extend(
+        [
+            'comment_profit="take_profit"',
+            'comment_loss="stop_loss"',
+            'comment_trailing="trailing_stop"',
+        ]
+    )
+    return args
+
+
+def _emit_risk_exit_lines(risk: RiskConfig, *, emit_atr_decl: bool = True) -> list[str]:
+    if not _risk_has_controls(risk):
+        return []
+
+    lines: list[str] = []
+    if _risk_uses_atr(risk):
+        if emit_atr_decl:
+            lines.append(f'_risk_atr = ta.atr({risk.atr_length})')
         lines.append('var float _entry_atr = na')
         lines.append(
             'if strategy.position_size != strategy.position_size[1] and strategy.position_size != 0'
@@ -757,10 +1064,60 @@ class PineV6Compiler:
     def __init__(self, registry: ComponentRegistry | None = None) -> None:
         self._registry = registry if registry is not None else DEFAULT_REGISTRY
 
+    def _collect_indicators_from_exprs(
+        self,
+        root_exprs: list[Expr],
+        embedded: dict[str, IndicatorSpec] | None = None,
+        *,
+        root_name: str | None = None,
+    ) -> dict[str, IndicatorSpec]:
+        local_embedded = embedded or {}
+        collected: dict[str, IndicatorSpec] = {}
+        visiting: list[str] = [root_name] if root_name is not None else []
+        visited: set[str] = set()
+
+        def _resolve(ind_name: str) -> IndicatorSpec | None:
+            if ind_name in local_embedded:
+                return local_embedded[ind_name]
+            if self._registry is not None and self._registry.has_indicator(ind_name):
+                return self._registry.get_indicator(ind_name)
+            return None
+
+        def _visit_indicator(ind_name: str, ind_spec: IndicatorSpec) -> None:
+            if ind_name in visiting:
+                cycle_start = visiting.index(ind_name)
+                chain = ' -> '.join([*visiting[cycle_start:], ind_name])
+                raise CompilationError(f'Circular indicator reference detected: {chain}')
+            if ind_name in visited:
+                return
+            visiting.append(ind_name)
+            _visit_exprs([*ind_spec.lets.values(), *ind_spec.outputs.values()])
+            visiting.pop()
+            visited.add(ind_name)
+            collected[ind_name] = ind_spec
+
+        def _visit_exprs(exprs: list[Expr]) -> None:
+            for expr in exprs:
+                for node in walk_expr(expr):
+                    if isinstance(node, IndicatorCallExpr):
+                        ind_name = node.name
+                        if ind_name in visiting:
+                            cycle_start = visiting.index(ind_name)
+                            chain = ' -> '.join([*visiting[cycle_start:], ind_name])
+                            raise CompilationError(
+                                f'Circular indicator reference detected: {chain}'
+                            )
+                        dep = _resolve(ind_name)
+                        if dep is not None:
+                            _visit_indicator(ind_name, dep)
+
+        _visit_exprs(root_exprs)
+        for ind_name, ind_spec in local_embedded.items():
+            if ind_name not in visited:
+                _visit_indicator(ind_name, ind_spec)
+        return collected
+
     def _collect_indicators(self, spec: StrategySpec) -> dict[str, IndicatorSpec]:
-        indicators = dict(spec.indicators)
-        if self._registry is None:
-            return indicators
         roots = [
             *spec.lets.values(),
             *[
@@ -775,15 +1132,24 @@ class PineV6Compiler:
                 if e is not None
             ],
         ]
-        for expr in roots:
-            for node in walk_expr(expr):
-                if (
-                    isinstance(node, IndicatorCallExpr)
-                    and node.name not in indicators
-                    and self._registry.has_indicator(node.name)
-                ):
-                    indicators[node.name] = self._registry.get_indicator(node.name)
-        return indicators
+        return self._collect_indicators_from_exprs(roots, spec.indicators)
+
+    @staticmethod
+    def _validate_mtf_timeframes(
+        indicators: dict[str, IndicatorSpec], base_timeframe: Timeframe
+    ) -> None:
+        for ind_name, ind_spec in indicators.items():
+            for expr in (*ind_spec.lets.values(), *ind_spec.outputs.values()):
+                for node in walk_expr(expr):
+                    if (
+                        isinstance(node, MTFExpr)
+                        and node.timeframe.minutes <= base_timeframe.minutes
+                    ):
+                        raise DSLError(
+                            f"Indicator '{ind_name}' MTF timeframe '{node.timeframe.value}' "
+                            f'must be strictly higher than base timeframe '
+                            f"'{base_timeframe.value}'"
+                        )
 
     def _compile_embedded_indicators(
         self,
@@ -791,9 +1157,13 @@ class PineV6Compiler:
         helper_defs: list[str],
         counter: list[int],
         timezone: str,
-    ) -> dict[str, tuple[str, list[str], list[str]]]:
+    ) -> tuple[dict[str, tuple[str, list[str], list[str]]], set[str]]:
         fn_map: dict[str, tuple[str, list[str], list[str]]] = {}
+        inline_indicators: set[str] = set()
         for ind_name, ind_spec in indicators.items():
+            if _indicator_needs_inline_expansion(ind_name, indicators):
+                inline_indicators.add(ind_name)
+                continue
             fn_name = f'_ind_{_sanitize_ident(ind_name, "fn_")}'
             param_order = list(ind_spec.params.keys())
             param_map = {p: _sanitize_ident(p, 'p_') for p in param_order}
@@ -832,7 +1202,7 @@ class PineV6Compiler:
             fn_lines.append(f'    {ret_expr}')
             helper_defs.append('\n'.join(fn_lines))
             fn_map[ind_name] = (fn_name, param_order, out_names)
-        return fn_map
+        return fn_map, inline_indicators
 
     def compile_indicator(self, spec: IndicatorSpec) -> str:
         """Compile an IndicatorSpec into a valid Pine Script v6 ``indicator(...)`` script."""
@@ -845,6 +1215,13 @@ class PineV6Compiler:
 
         counter = [0]
         helper_defs: list[str] = []
+        active_indicators = self._collect_indicators_from_exprs(
+            [*spec.lets.values(), *spec.outputs.values()],
+            root_name=spec.name,
+        )
+        fn_map, inline_indicators = self._compile_embedded_indicators(
+            active_indicators, helper_defs, counter, 'America/New_York'
+        )
         param_map = {k: _sanitize_ident(k, 'p_') for k in spec.params}
         let_map: dict[str, str] = {}
         body_stmts: list[str] = []
@@ -852,11 +1229,12 @@ class PineV6Compiler:
             param_map=param_map,
             let_map=let_map,
             let_exprs=spec.lets,
-            embedded_indicators={},
-            indicator_fn_map={},
+            embedded_indicators=active_indicators,
+            indicator_fn_map=fn_map,
             registry=self._registry,
             helper_defs=helper_defs,
             counter=counter,
+            inline_indicators=inline_indicators,
         )
 
         for l_name, l_expr in spec.lets.items():
@@ -916,7 +1294,8 @@ class PineV6Compiler:
         counter = [0]
         helper_defs: list[str] = []
         active_indicators = self._collect_indicators(spec)
-        fn_map = self._compile_embedded_indicators(
+        self._validate_mtf_timeframes(active_indicators, spec.timeframe)
+        fn_map, inline_indicators = self._compile_embedded_indicators(
             active_indicators, helper_defs, counter, spec.session.timezone
         )
 
@@ -932,7 +1311,10 @@ class PineV6Compiler:
             registry=self._registry,
             helper_defs=helper_defs,
             counter=counter,
+            inline_indicators=inline_indicators,
             timezone=spec.session.timezone,
+            base_timeframe=spec.timeframe,
+            rth_end=spec.session.rth_end,
         )
 
         for l_name, l_expr in spec.lets.items():
@@ -1009,6 +1391,10 @@ class PineV6Compiler:
 
         if mode == 'strategy':
             lines.append('// Execution')
+            has_risk = _risk_has_controls(spec.risk)
+            uses_atr = _risk_uses_atr(spec.risk)
+            if uses_atr:
+                lines.append(f'_risk_atr = ta.atr({spec.risk.atr_length})')
             long_guard = (
                 'long_entry_cond'
                 if spec.risk.reverse_on_opposite
@@ -1022,17 +1408,25 @@ class PineV6Compiler:
             if spec.long_entry is not None:
                 lines.append(f'if {long_guard}')
                 lines.append('    strategy.entry("Long", strategy.long)')
+                if has_risk:
+                    b_args = ', '.join(_emit_pine_entry_bracket_args(spec.risk, is_long=True))
+                    lines.append('    if strategy.position_size <= 0')
+                    lines.append(f'        strategy.exit({b_args})')
             if spec.long_exit is not None:
                 lines.append('if long_exit_cond and strategy.position_size > 0')
                 lines.append('    strategy.close("Long", comment="signal")')
             if spec.short_entry is not None and spec.risk.allow_short:
                 lines.append(f'if {short_guard}')
                 lines.append('    strategy.entry("Short", strategy.short)')
+                if has_risk:
+                    b_args = ', '.join(_emit_pine_entry_bracket_args(spec.risk, is_long=False))
+                    lines.append('    if strategy.position_size >= 0')
+                    lines.append(f'        strategy.exit({b_args})')
             if spec.short_exit is not None and spec.risk.allow_short:
                 lines.append('if short_exit_cond and strategy.position_size < 0')
                 lines.append('    strategy.close("Short", comment="signal")')
 
-            risk_lines = _emit_risk_exit_lines(spec.risk)
+            risk_lines = _emit_risk_exit_lines(spec.risk, emit_atr_decl=False)
             if risk_lines:
                 lines.append('')
                 lines.append('// Risk Controls')

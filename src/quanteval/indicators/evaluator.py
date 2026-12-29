@@ -191,6 +191,7 @@ class DSLEvaluator:
                 target,
                 data,
                 params=params,
+                indicators=indicators,
                 htf_data=htf_data,
                 base_timeframe=base_timeframe,
                 session=session,
@@ -248,11 +249,19 @@ class DSLEvaluator:
         data: pd.DataFrame,
         *,
         params: dict[str, Any] | None = None,
+        indicators: dict[str, IndicatorSpec] | None = None,
         htf_data: dict[Timeframe, pd.DataFrame] | None = None,
         base_timeframe: Timeframe | None = None,
         session: SessionConfig | None = None,
+        _call_stack: tuple[str, ...] = (),
+        _htf_cache: dict[Timeframe, pd.DataFrame] | None = None,
     ) -> dict[str, pd.Series]:
         """Evaluate an ``IndicatorSpec`` returning a mapping of output name -> Series."""
+        if spec.name in _call_stack:
+            chain = ' -> '.join([*_call_stack, spec.name])
+            raise DSLError(f'Circular indicator reference detected: {chain}')
+        next_stack = (*_call_stack, spec.name)
+
         df = validate_ohlcv_frame(data)
         resolved = spec.default_params()
         if params:
@@ -272,7 +281,8 @@ class DSLEvaluator:
             return {k: v.reindex(df.index) for k, v in raw.items()}
 
         sess = session or SessionConfig()
-        htf_cache: dict[Timeframe, pd.DataFrame] = {}
+        htf_cache = {} if _htf_cache is None else _htf_cache
+        active_indicators = indicators or {}
         local_env: dict[str, pd.Series] = {}
         for let_name, let_expr in spec.lets.items():
             local_env[let_name] = self._eval_node(
@@ -280,11 +290,12 @@ class DSLEvaluator:
                 df,
                 params=resolved,
                 env=local_env,
-                indicators={},
+                indicators=active_indicators,
                 htf_data=htf_data,
                 htf_cache=htf_cache,
                 base_timeframe=base_timeframe,
                 session=sess,
+                call_stack=next_stack,
             )
 
         outputs: dict[str, pd.Series] = {}
@@ -294,11 +305,12 @@ class DSLEvaluator:
                 df,
                 params=resolved,
                 env=local_env,
-                indicators={},
+                indicators=active_indicators,
                 htf_data=htf_data,
                 htf_cache=htf_cache,
                 base_timeframe=base_timeframe,
                 session=sess,
+                call_stack=next_stack,
             )
         return outputs
 
@@ -424,7 +436,22 @@ class DSLEvaluator:
         if field_name == 'is_first_bar':
             return (dates != dates.shift(1)).fillna(True).astype(bool)
         if field_name == 'is_last_bar':
-            return (dates != dates.shift(-1)).fillna(True).astype(bool)
+            if base_timeframe is Timeframe.D1:
+                return pd.Series(True, index=df.index, dtype=bool)
+            if base_timeframe is not None:
+                step_mins = float(base_timeframe.minutes)
+            else:
+                if len(idx_et) >= 2:
+                    same_day = idx_et.date[1:] == idx_et.date[:-1]
+                    if not np.any(same_day):
+                        return pd.Series(True, index=df.index, dtype=bool)
+                    diffs = np.diff(mod)[same_day]
+                    pos_diffs = diffs[diffs > 0]
+                    step_mins = float(np.median(pos_diffs)) if len(pos_diffs) > 0 else 5.0
+                else:
+                    step_mins = 5.0
+            mask = (mod >= (float(rth_end) - step_mins)) & (mod < float(rth_end))
+            return pd.Series(mask, index=df.index, dtype=bool)
 
         raise DSLError(f"Unsupported series field '{field_name}'")
 
@@ -440,6 +467,7 @@ class DSLEvaluator:
         htf_cache: dict[Timeframe, pd.DataFrame],
         base_timeframe: Timeframe | None,
         session: SessionConfig,
+        call_stack: tuple[str, ...] = (),
     ) -> pd.Series:
         if isinstance(expr, LiteralExpr):
             dtype = bool if isinstance(expr.value, bool) else float
@@ -473,6 +501,7 @@ class DSLEvaluator:
                 htf_cache=htf_cache,
                 base_timeframe=base_timeframe,
                 session=session,
+                call_stack=call_stack,
             )
             if expr.op == '-':
                 return -operand.astype(float)
@@ -483,6 +512,9 @@ class DSLEvaluator:
             if expr.op == 'log':
                 arr = operand.astype(float)
                 return np.log(arr.where(arr > 0.0, np.nan))
+            if expr.op == 'sqrt':
+                arr = operand.astype(float)
+                return np.sqrt(arr.where(arr >= 0.0, np.nan))
             raise DSLError(f"Unsupported unary op '{expr.op}'")
 
         if isinstance(expr, BinaryExpr):
@@ -496,6 +528,7 @@ class DSLEvaluator:
                 htf_cache=htf_cache,
                 base_timeframe=base_timeframe,
                 session=session,
+                call_stack=call_stack,
             )
             right = self._eval_node(
                 expr.right,
@@ -507,6 +540,7 @@ class DSLEvaluator:
                 htf_cache=htf_cache,
                 base_timeframe=base_timeframe,
                 session=session,
+                call_stack=call_stack,
             )
             op = expr.op
             if op == '+':
@@ -548,6 +582,7 @@ class DSLEvaluator:
                     htf_cache=htf_cache,
                     base_timeframe=base_timeframe,
                     session=session,
+                    call_stack=call_stack,
                 )
                 .fillna(False)
                 .astype(bool)
@@ -562,6 +597,7 @@ class DSLEvaluator:
                 htf_cache=htf_cache,
                 base_timeframe=base_timeframe,
                 session=session,
+                call_stack=call_stack,
             )
             if_false = self._eval_node(
                 expr.if_false,
@@ -573,6 +609,7 @@ class DSLEvaluator:
                 htf_cache=htf_cache,
                 base_timeframe=base_timeframe,
                 session=session,
+                call_stack=call_stack,
             )
             both_bool = pd.api.types.is_bool_dtype(if_true.dtype) and pd.api.types.is_bool_dtype(
                 if_false.dtype
@@ -591,6 +628,7 @@ class DSLEvaluator:
                 htf_cache=htf_cache,
                 base_timeframe=base_timeframe,
                 session=session,
+                call_stack=call_stack,
             )
 
         if isinstance(expr, MTFExpr):
@@ -601,7 +639,9 @@ class DSLEvaluator:
                 indicators=indicators,
                 htf_data=htf_data,
                 htf_cache=htf_cache,
+                base_timeframe=base_timeframe,
                 session=session,
+                call_stack=call_stack,
             )
 
         raise DSLError(f'Unsupported expression node type: {type(expr).__name__}')
@@ -618,6 +658,7 @@ class DSLEvaluator:
         htf_cache: dict[Timeframe, pd.DataFrame],
         base_timeframe: Timeframe | None,
         session: SessionConfig,
+        call_stack: tuple[str, ...] = (),
     ) -> pd.Series:
         resolved_args: dict[str, Any] = {}
         for arg_name, raw_val in expr.args.items():
@@ -638,6 +679,7 @@ class DSLEvaluator:
                     htf_cache=htf_cache,
                     base_timeframe=base_timeframe,
                     session=session,
+                    call_stack=call_stack,
                 )
             else:
                 resolved_args[arg_name] = raw_val
@@ -648,9 +690,12 @@ class DSLEvaluator:
                 indicators[expr.name],
                 df,
                 params=resolved_args,
+                indicators=indicators,
                 htf_data=htf_data,
                 base_timeframe=base_timeframe,
                 session=session,
+                _call_stack=call_stack,
+                _htf_cache=htf_cache,
             )
             return self._select_output(expr.name, outputs, expr.output)
 
@@ -660,9 +705,12 @@ class DSLEvaluator:
                 self.registry.get_indicator(expr.name),
                 df,
                 params=resolved_args,
+                indicators=indicators,
                 htf_data=htf_data,
                 base_timeframe=base_timeframe,
                 session=session,
+                _call_stack=call_stack,
+                _htf_cache=htf_cache,
             )
             return self._select_output(expr.name, outputs, expr.output)
 
@@ -710,9 +758,16 @@ class DSLEvaluator:
         indicators: dict[str, IndicatorSpec],
         htf_data: dict[Timeframe, pd.DataFrame] | None,
         htf_cache: dict[Timeframe, pd.DataFrame],
+        base_timeframe: Timeframe | None,
         session: SessionConfig,
+        call_stack: tuple[str, ...] = (),
     ) -> pd.Series:
         target_tf = expr.timeframe
+        if base_timeframe is not None and target_tf.minutes <= base_timeframe.minutes:
+            raise DSLError(
+                f"MTF timeframe '{target_tf.value}' must be strictly higher than "
+                f"base timeframe '{base_timeframe.value}'"
+            )
         if target_tf in htf_cache:
             htf_df = htf_cache[target_tf]
         elif htf_data is not None and target_tf in htf_data:
@@ -732,5 +787,6 @@ class DSLEvaluator:
             htf_cache=htf_cache,
             base_timeframe=target_tf,
             session=session,
+            call_stack=call_stack,
         )
         return _project_htf_causally(htf_series, df.index, target_tf)

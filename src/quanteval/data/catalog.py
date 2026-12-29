@@ -23,6 +23,31 @@ from quanteval.exceptions import DataError
 from quanteval.types import Timeframe
 
 
+def _provider_provenance(
+    prov: MarketDataProvider | None,
+    *,
+    rth_only: bool,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {'rth_only': bool(rth_only)}
+    if prov is not None:
+        for attr in ('feed', 'adjustment'):
+            val = getattr(prov, attr, None)
+            if val is not None:
+                meta[attr] = val
+    return meta
+
+
+def _provenance_compatible(cached: dict[str, Any], requested: dict[str, Any]) -> bool:
+    if not cached:
+        return not requested
+    for key in ('feed', 'adjustment'):
+        if key in requested and cached.get(key) != requested[key]:
+            return False
+    if cached.get('rth_only') is True and requested.get('rth_only') is False:
+        return False
+    return True
+
+
 def _cache_covers_range(
     cached: pd.DataFrame,
     start: str | pd.Timestamp | None,
@@ -126,24 +151,44 @@ class DataCatalog:
             )
             return resample_bars(base_df, tf, rth_only=rth_only)
 
+        prov_obj = self.providers.get(prov_name)
+        req_prov = _provider_provenance(prov_obj, rth_only=rth_only)
+
         if use_cache and not refresh and self.store.exists(prov_name, sym, tf):
-            cached = self.store.read(prov_name, sym, tf)
-            if _cache_covers_range(cached, start, end):
-                sliced = slice_ohlcv_frame(cached, start=start, end=end)
-                if rth_only and tf.is_intraday:
-                    sliced = filter_rth(sliced)
-                if not sliced.empty:
-                    return sliced
+            cached_prov = self.store.read_provenance(prov_name, sym, tf)
+            if _provenance_compatible(cached_prov, req_prov):
+                cached = self.store.read(prov_name, sym, tf)
+                if _cache_covers_range(cached, start, end):
+                    sliced = slice_ohlcv_frame(cached, start=start, end=end)
+                    if rth_only and tf.is_intraday:
+                        sliced = filter_rth(sliced)
+                    if not sliced.empty:
+                        return sliced
 
         if prov_name not in self.providers and use_cache:
             finer_tf = self._find_finer_cached_timeframe(prov_name, sym, tf)
             if finer_tf is not None:
-                finer_df = self.store.read(prov_name, sym, finer_tf)
-                sliced = slice_ohlcv_frame(finer_df, start=start, end=end)
-                if not sliced.empty:
-                    return resample_bars(sliced, tf, rth_only=rth_only)
+                finer_prov = self.store.read_provenance(prov_name, sym, finer_tf)
+                if _provenance_compatible(finer_prov, req_prov):
+                    finer_df = self.store.read(prov_name, sym, finer_tf)
+                    if _cache_covers_range(finer_df, start, end):
+                        sliced = slice_ohlcv_frame(finer_df, start=start, end=end)
+                        if not sliced.empty:
+                            return resample_bars(sliced, tf, rth_only=rth_only)
 
         prov = self.get_provider(prov_name)
+        if isinstance(prov, AlpacaProvider) and prov.rth_only != rth_only:
+            prov = AlpacaProvider(
+                api_key=prov.api_key,
+                api_secret=prov.api_secret,
+                feed=prov.feed,
+                adjustment=prov.adjustment,
+                rth_only=rth_only,
+                base_url=prov.base_url,
+                timeout=prov.timeout,
+                limit=prov.limit,
+            )
+        req_prov = _provider_provenance(prov, rth_only=rth_only)
         fetched = prov.fetch(sym, tf, start=start, end=end)
         if rth_only and tf.is_intraday:
             fetched = filter_rth(fetched)
@@ -151,7 +196,11 @@ class DataCatalog:
                 raise DataError(f'No RTH bars fetched for {sym} ({tf.value}) from {prov_name}')
 
         if use_cache:
-            stored = self.store.upsert(prov_name, sym, tf, fetched)
+            if refresh:
+                self.store.write(prov_name, sym, tf, fetched, provenance=req_prov)
+                stored = fetched
+            else:
+                stored = self.store.upsert(prov_name, sym, tf, fetched, provenance=req_prov)
             result = slice_ohlcv_frame(stored, start=start, end=end)
         else:
             result = slice_ohlcv_frame(fetched, start=start, end=end)
@@ -225,7 +274,7 @@ class DataCatalog:
             df = filter_rth(df)
             if df.empty:
                 raise DataError(f'No RTH bars found when importing {path}')
-        return self.store.upsert(provider, symbol, tf, df)
+        return self.store.upsert(provider, symbol, tf, df, provenance={'rth_only': bool(rth_only)})
 
     def inspect_cache(
         self,

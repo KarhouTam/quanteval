@@ -1,0 +1,174 @@
+schema_version: '2.0'
+kind: indicator
+name: intraday_range_exhaustion
+description: Tracks fraction of prior-day Daily ATR already consumed by today's session range (adr_consumed) plus Session Internal Bar Strength (session_ibs).
+overlay: false
+params:
+  daily_atr_len:
+    type: int
+    default: 14
+    min: 5
+    max: 30
+    step: 1
+    description: Prior-day Daily ATR lookback length for range exhaustion normalization
+lets:
+  d_high:
+    kind: indicator
+    name: session_high
+    args:
+      source:
+        kind: series
+        field: high
+  d_low:
+    kind: indicator
+    name: session_low
+    args:
+      source:
+        kind: series
+        field: low
+  d_range:
+    kind: binary
+    op: '-'
+    left:
+      kind: ref
+      name: d_high
+    right:
+      kind: ref
+      name: d_low
+  d_atr:
+    kind: mtf
+    timeframe: 1d
+    expr:
+      kind: indicator
+      name: atr
+      args:
+        length:
+          kind: param
+          name: daily_atr_len
+  safe_d_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: d_atr
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: d_atr
+  safe_d_range:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: d_range
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: d_range
+outputs:
+  day_high:
+    kind: ref
+    name: d_high
+  day_low:
+    kind: ref
+    name: d_low
+  day_range:
+    kind: ref
+    name: d_range
+  daily_atr:
+    kind: ref
+    name: d_atr
+  adr_consumed:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: d_atr
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: '/'
+      left:
+        kind: ref
+        name: d_range
+      right:
+        kind: ref
+        name: safe_d_atr
+  session_ibs:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: d_range
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.5
+    if_false:
+      kind: binary
+      op: '/'
+      left:
+        kind: binary
+        op: '-'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: d_low
+      right:
+        kind: ref
+        name: safe_d_range
+tags:
+  - volatility
+  - exhaustion
+  - adr
+  - atr
+  - ibs
+  - intraday
+  - mtf
+  - us_equities
+metadata:
+  role: volatility
+  timeframes:
+    - 1m
+    - 5m
+    - 1h
+    - 4h
+  outputs:
+    day_high: Causal running high of the current US/Eastern trading session
+    day_low: Causal running low of the current US/Eastern trading session
+    day_range: Current intraday session range (day_high - day_low)
+    daily_atr: Strictly causal prior-day Wilder ATR(daily_atr_len) from completed 1d bars
+    adr_consumed: Fraction of prior-day Daily ATR consumed today (day_range / daily_atr)
+    session_ibs: Session Internal Bar Strength ((close - day_low) / day_range, 0.5 when day_range == 0)
+  pair_with:
+    - location
+    - participation
+    - session
+  notes: Requires an intraday base timeframe strictly finer than 1d. Use adr_consumed < 0.80 to avoid chasing late breakouts after daily range exhaustion.

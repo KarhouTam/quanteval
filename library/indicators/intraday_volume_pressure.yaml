@@ -1,0 +1,254 @@
+schema_version: '2.0'
+kind: indicator
+name: intraday_volume_pressure
+description: Bar-level OHLCV buying-pressure proxy using CLV x Volume session accumulation, normalized session delta ratio, rolling CMF, and MFI.
+overlay: false
+params:
+  cmf_len:
+    type: int
+    default: 20
+    min: 5
+    max: 60
+    step: 1
+    description: Chaikin Money Flow rolling SMA length
+  mfi_len:
+    type: int
+    default: 14
+    min: 5
+    max: 40
+    step: 1
+    description: Money Flow Index lookback length
+lets:
+  hl_range:
+    kind: binary
+    op: '-'
+    left:
+      kind: series
+      field: high
+    right:
+      kind: series
+      field: low
+  safe_hl_range:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: hl_range
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: hl_range
+  clv_val:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: hl_range
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: '/'
+      left:
+        kind: binary
+        op: '-'
+        left:
+          kind: binary
+          op: '-'
+          left:
+            kind: binary
+            op: '*'
+            left:
+              kind: literal
+              value: 2.0
+            right:
+              kind: series
+              field: close
+          right:
+            kind: series
+            field: high
+        right:
+          kind: series
+          field: low
+      right:
+        kind: ref
+        name: safe_hl_range
+  mfv:
+    kind: binary
+    op: '*'
+    left:
+      kind: ref
+      name: clv_val
+    right:
+      kind: series
+      field: volume
+  cum_mfv:
+    kind: indicator
+    name: session_cumsum
+    args:
+      source:
+        kind: ref
+        name: mfv
+  cum_vol:
+    kind: indicator
+    name: session_cumsum
+    args:
+      source:
+        kind: series
+        field: volume
+  safe_cum_vol:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: cum_vol
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: cum_vol
+  sma_mfv:
+    kind: indicator
+    name: sma
+    args:
+      source:
+        kind: ref
+        name: mfv
+      length:
+        kind: param
+        name: cmf_len
+  sma_vol:
+    kind: indicator
+    name: sma
+    args:
+      source:
+        kind: series
+        field: volume
+      length:
+        kind: param
+        name: cmf_len
+  safe_sma_vol:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: sma_vol
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: sma_vol
+  mfi_val:
+    kind: indicator
+    name: mfi
+    args:
+      length:
+        kind: param
+        name: mfi_len
+outputs:
+  clv:
+    kind: ref
+    name: clv_val
+  session_delta_proxy:
+    kind: ref
+    name: cum_mfv
+  session_delta_ratio:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: cum_vol
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: '/'
+      left:
+        kind: ref
+        name: cum_mfv
+      right:
+        kind: ref
+        name: safe_cum_vol
+  cmf:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: sma_vol
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: '/'
+      left:
+        kind: ref
+        name: sma_mfv
+      right:
+        kind: ref
+        name: safe_sma_vol
+  mfi:
+    kind: ref
+    name: mfi_val
+tags:
+  - participation
+  - volume
+  - clv
+  - cmf
+  - mfi
+  - buying_pressure
+  - intraday
+  - us_equities
+metadata:
+  role: participation
+  timeframes:
+    - 1m
+    - 5m
+  outputs:
+    clv: Bar Close Location Value in [-1, +1] ((2*close - high - low) / (high - low), 0.0 when high == low)
+    session_delta_proxy: Daily-resetting cumulative sum of bar-level CLV x Volume
+    session_delta_ratio: Volume-normalized session buying-pressure ratio in [-1, +1] (session_delta_proxy / session_cumsum(volume))
+    cmf: Rolling Chaikin Money Flow over cmf_len bars
+    mfi: Money Flow Index over mfi_len bars
+  pair_with:
+    - location
+    - trend
+    - volatility
+    - session
+  notes: 'Proxy warning: bar-level OHLCV buying-pressure proxy (CLV x Volume), NOT tick-level Lee-Ready CVD. Infers pressure solely from bar close location and can diverge when passive limit orders absorb market orders intrabar.'

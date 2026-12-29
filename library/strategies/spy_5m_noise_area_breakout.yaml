@@ -1,0 +1,229 @@
+schema_version: '2.0'
+kind: strategy
+name: spy_5m_noise_area_breakout
+description: 5m SPY/QQQ volatility-gated time-of-day Noise Area breakout confirmed by session volume buying pressure with VWAP exit, ATR trailing stop, and EOD flatten.
+symbols:
+  - SPY
+  - QQQ
+timeframe: 5m
+params:
+  lookback_days:
+    type: int
+    default: 10
+    min: 5
+    max: 30
+    step: 1
+    description: Prior trading days averaged for time-of-day Noise Area sigma
+  band_mult:
+    type: float
+    default: 1.0
+    min: 0.5
+    max: 2.5
+    step: 0.25
+    description: Multiplier applied to time-of-day Noise Area volatility bands
+  min_vol_ratio:
+    type: float
+    default: 0.95
+    min: 0.5
+    max: 2.0
+    step: 0.05
+    description: Minimum short/long ATR volatility expansion ratio gating breakouts
+lets:
+  na_upper:
+    kind: indicator
+    name: noise_area_bands
+    output: upper
+    args:
+      lookback_days:
+        kind: param
+        name: lookback_days
+      band_mult:
+        kind: param
+        name: band_mult
+  na_lower:
+    kind: indicator
+    name: noise_area_bands
+    output: lower
+    args:
+      lookback_days:
+        kind: param
+        name: lookback_days
+      band_mult:
+        kind: param
+        name: band_mult
+  session_vwap:
+    kind: indicator
+    name: vwap_stdev_bands
+    output: vwap
+    args: {}
+  session_delta_ratio:
+    kind: indicator
+    name: intraday_volume_pressure
+    output: session_delta_ratio
+    args: {}
+  vol_ratio:
+    kind: indicator
+    name: volatility_regime
+    output: vol_ratio
+    args: {}
+long_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: binary
+      op: and
+      left:
+        kind: binary
+        op: '>'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: na_upper
+      right:
+        kind: binary
+        op: '>'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: session_vwap
+    right:
+      kind: binary
+      op: '>='
+      left:
+        kind: ref
+        name: vol_ratio
+      right:
+        kind: param
+        name: min_vol_ratio
+  right:
+    kind: binary
+    op: '>'
+    left:
+      kind: ref
+      name: session_delta_ratio
+    right:
+      kind: literal
+      value: 0.0
+long_exit:
+  kind: binary
+  op: '<'
+  left:
+    kind: series
+    field: close
+  right:
+    kind: ref
+    name: session_vwap
+short_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: binary
+      op: and
+      left:
+        kind: binary
+        op: '<'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: na_lower
+      right:
+        kind: binary
+        op: '<'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: session_vwap
+    right:
+      kind: binary
+      op: '>='
+      left:
+        kind: ref
+        name: vol_ratio
+      right:
+        kind: param
+        name: min_vol_ratio
+  right:
+    kind: binary
+    op: '<'
+    left:
+      kind: ref
+      name: session_delta_ratio
+    right:
+      kind: literal
+      value: 0.0
+short_exit:
+  kind: binary
+  op: '>'
+  left:
+    kind: series
+    field: close
+  right:
+    kind: ref
+    name: session_vwap
+plots:
+  Noise Area Upper:
+    kind: ref
+    name: na_upper
+  Noise Area Lower:
+    kind: ref
+    name: na_lower
+  Session VWAP:
+    kind: ref
+    name: session_vwap
+risk:
+  trailing_stop_atr_mult: 3.0
+  atr_length: 14
+  position_size_pct: 1.0
+  allow_short: true
+  reverse_on_opposite: true
+  intrabar_fill_policy: conservative
+session:
+  timezone: America/New_York
+  rth_only: true
+  rth_start: '09:30'
+  rth_end: '16:00'
+  entry_start: '09:40'
+  entry_end: '15:30'
+  flatten_eod: true
+  flatten_minutes_before_close: 10
+costs:
+  commission_per_share: 0.0
+  commission_bps: 0.0
+  slippage_bps: 1.0
+  min_commission: 0.0
+tags:
+  - intraday
+  - 5m
+  - noise_area
+  - breakout
+  - tod
+  - vwap
+  - volume_pressure
+  - volatility
+  - spy
+  - qqq
+metadata:
+  archetype: noise_area_breakout
+  uses_indicators:
+    - noise_area_bands
+    - vwap_stdev_bands
+    - intraday_volume_pressure
+    - volatility_regime
+  roles_combined:
+    - location
+    - participation
+    - volatility

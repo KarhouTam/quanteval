@@ -1,0 +1,238 @@
+schema_version: '2.0'
+kind: indicator
+name: ema_pullback_trend
+description: Intraday EMA 9/20 directional trend stack with scale-invariant ATR-normalized
+  spread, slow-EMA slope, and pullback distance from the slow EMA.
+overlay: true
+params:
+  fast_len:
+    type: int
+    default: 9
+    min: 3.0
+    max: 30.0
+    step: 1.0
+    description: Fast EMA lookback length
+  slow_len:
+    type: int
+    default: 20
+    min: 10.0
+    max: 100.0
+    step: 1.0
+    description: Slow EMA lookback length
+  slope_bars:
+    type: int
+    default: 3
+    min: 1.0
+    max: 20.0
+    step: 1.0
+    description: Bars lookback for slow EMA slope
+  atr_len:
+    type: int
+    default: 14
+    min: 5.0
+    max: 50.0
+    step: 1.0
+    description: Wilder ATR lookback for normalization
+lets:
+  fast_ema:
+    kind: indicator
+    name: ema
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: fast_len
+  slow_ema:
+    kind: indicator
+    name: ema
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: slow_len
+  atr_val:
+    kind: indicator
+    name: atr
+    args:
+      length:
+        kind: param
+        name: atr_len
+  safe_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: atr_val
+  slow_chg:
+    kind: indicator
+    name: change
+    args:
+      source:
+        kind: ref
+        name: slow_ema
+      length:
+        kind: param
+        name: slope_bars
+outputs:
+  ema_fast:
+    kind: ref
+    name: fast_ema
+  ema_slow:
+    kind: ref
+    name: slow_ema
+  trend_dir:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: fast_ema
+      right:
+        kind: ref
+        name: slow_ema
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ternary
+      cond:
+        kind: binary
+        op: <
+        left:
+          kind: ref
+          name: fast_ema
+        right:
+          kind: ref
+          name: slow_ema
+      if_true:
+        kind: literal
+        value: -1.0
+      if_false:
+        kind: literal
+        value: 0.0
+  spread_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: /
+      left:
+        kind: binary
+        op: '-'
+        left:
+          kind: ref
+          name: fast_ema
+        right:
+          kind: ref
+          name: slow_ema
+      right:
+        kind: ref
+        name: safe_atr
+  slope_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: /
+      left:
+        kind: ref
+        name: slow_chg
+      right:
+        kind: ref
+        name: safe_atr
+  dist_slow_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: /
+      left:
+        kind: binary
+        op: '-'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: slow_ema
+      right:
+        kind: ref
+        name: safe_atr
+tags:
+- trend
+- ema
+- pullback
+- atr
+- intraday
+- us_equities
+metadata:
+  role: trend
+  timeframes:
+  - 1m
+  - 5m
+  - 1h
+  - 4h
+  - 1d
+  outputs:
+    ema_fast: Fast EMA line (default 9)
+    ema_slow: Slow EMA line (default 20)
+    trend_dir: +1.0 when ema_fast > ema_slow, -1.0 when below, else 0.0
+    spread_atr: (ema_fast - ema_slow) normalized by Wilder ATR
+    slope_atr: Slow EMA change over slope_bars normalized by Wilder ATR
+    dist_slow_atr: (close - ema_slow) normalized by Wilder ATR for pullback depth
+  pair_with:
+  - location
+  - oscillator
+  - volatility
+  - session
+  notes: Scale-invariant EMA pullback structure designed for cross-symbol QQQ/SPY
+    transferability; pair with vwap_stdev_bands and rsi_pullback.

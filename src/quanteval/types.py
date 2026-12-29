@@ -84,12 +84,12 @@ class Timeframe(StrEnum):
 
     @property
     def alpaca_timeframe(self) -> str:
-        """Alpaca REST v2 timeframe string (4h is resampled from 1h or 1m)."""
+        """Alpaca REST v2 timeframe string (1h/4h derive from 30Min for 09:30 ET anchoring)."""
         return {
             Timeframe.M1: '1Min',
             Timeframe.M5: '5Min',
-            Timeframe.H1: '1Hour',
-            Timeframe.H4: '1Hour',
+            Timeframe.H1: '30Min',
+            Timeframe.H4: '30Min',
             Timeframe.D1: '1Day',
         }[self]
 
@@ -182,7 +182,12 @@ class CostConfig(BaseModel):
 
 
 class SessionConfig(BaseModel):
-    """US equity market session rules (America/New_York RTH by default)."""
+    """US equity market session rules (America/New_York RTH by default).
+
+    ``flatten_eod`` uses the causal wall-clock ``rth_end - flatten_minutes_before_close``
+    cutoff so FastBacktestEngine, Pine Script v6, and PyneCore match identically without
+    requiring an exchange early-close holiday calendar.
+    """
 
     model_config = ConfigDict(extra='forbid')
 

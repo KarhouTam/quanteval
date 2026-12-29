@@ -316,7 +316,7 @@ def test_alpaca_provider_pagination_resample_and_errors(monkeypatch, qqq_5m_bars
     assert len(seen_urls) == 2
     q1 = urllib.parse.parse_qs(urllib.parse.urlparse(seen_urls[0]).query)
     q2 = urllib.parse.parse_qs(urllib.parse.urlparse(seen_urls[1]).query)
-    assert q1['timeframe'] == ['1Hour']
+    assert q1['timeframe'] == ['30Min']
     assert q1['feed'] == ['sip']
     assert q1['adjustment'] == ['all']
     assert q2['page_token'] == ['page-2']
@@ -442,3 +442,145 @@ def test_data_catalog_cache_multi_timeframe_and_import(tmp_path, qqq_5m_bars):
     inspected = catalog.inspect_cache(provider='local', symbol='SPY')
     assert len(inspected) == 1
     assert inspected[0]['rows'] == 2 * 78
+
+
+def test_alpaca_sip_default_0930_anchoring_and_cache_provenance(tmp_path, qqq_5m_bars):
+    assert AlpacaProvider().feed == 'sip'
+
+    two_days = qqq_5m_bars.iloc[: 2 * 78]
+    m30_df = (
+        two_days.resample('30min', origin='start_day')
+        .agg({'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last', 'volume': 'sum'})
+        .dropna()
+    )
+    records = [
+        {
+            't': ts.tz_convert('UTC').isoformat().replace('+00:00', 'Z'),
+            'o': float(row['open']),
+            'h': float(row['high']),
+            'l': float(row['low']),
+            'c': float(row['close']),
+            'v': float(row['volume']),
+        }
+        for ts, row in m30_df.iterrows()
+    ]
+    seen_queries: list[dict[str, list[str]]] = []
+
+    def fake_urlopen(req, timeout=30.0):
+        seen_queries.append(urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query))
+        resp = MagicMock()
+        resp.read.return_value = json.dumps({'bars': records, 'next_page_token': None}).encode()
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = None
+        return resp
+
+    prov = AlpacaProvider(api_key='k', api_secret='s', rth_only=True)
+    with patch('urllib.request.urlopen', side_effect=fake_urlopen):
+        h1 = prov.fetch('QQQ', Timeframe.H1)
+        d1 = prov.fetch('QQQ', Timeframe.D1, start='2025-01-06', end='2025-01-07')
+
+    assert seen_queries[0]['timeframe'] == ['30Min']
+    assert seen_queries[0]['feed'] == ['sip']
+    assert 'start' in seen_queries[0]
+    assert 'end' not in seen_queries[0]
+    assert len(h1) == 14
+    assert [ts.strftime('%H:%M') for ts in h1.index[:7]] == [
+        '09:30',
+        '10:30',
+        '11:30',
+        '12:30',
+        '13:30',
+        '14:30',
+        '15:30',
+    ]
+    assert seen_queries[1]['timeframe'] == ['30Min']
+    assert len(d1) == 2
+    assert all(ts.strftime('%H:%M') == '09:30' for ts in d1.index)
+
+    retry_queries: list[dict[str, list[str]]] = []
+
+    def fake_free_tier_urlopen(req, timeout=30.0):
+        retry_queries.append(urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query))
+        if len(retry_queries) == 1:
+            raise urllib.error.HTTPError(
+                url=req.full_url,
+                code=403,
+                msg='Forbidden',
+                hdrs=None,
+                fp=io.BytesIO(
+                    b'{"message": "subscription does not permit querying recent SIP data"}'
+                ),
+            )
+        resp = MagicMock()
+        resp.read.return_value = json.dumps({'bars': records, 'next_page_token': None}).encode()
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = None
+        return resp
+
+    with patch('urllib.request.urlopen', side_effect=fake_free_tier_urlopen):
+        with pytest.warns(UserWarning, match='15-min free-tier delay'):
+            retried = prov.fetch('QQQ', Timeframe.H1, start='2025-01-06')
+    assert len(retry_queries) == 2
+    assert 'end' not in retry_queries[0]
+    assert 'end' in retry_queries[1]
+    assert len(retried) == 14
+
+    store = ParquetBarStore(tmp_path / 'prov_cache')
+    store.upsert(
+        'alpaca',
+        'QQQ',
+        Timeframe.M5,
+        two_days,
+        provenance={'feed': 'iex', 'adjustment': 'split', 'rth_only': True},
+    )
+    with pytest.raises(DataError, match='provenance mismatch'):
+        store.upsert(
+            'alpaca',
+            'QQQ',
+            Timeframe.M5,
+            two_days,
+            provenance={'feed': 'sip', 'adjustment': 'split', 'rth_only': True},
+        )
+
+    store.write('alpaca', 'SPY', Timeframe.M5, two_days, provenance=None)
+    with pytest.raises(DataError, match='provenance mismatch'):
+        store.upsert(
+            'alpaca',
+            'SPY',
+            Timeframe.M5,
+            two_days,
+            provenance={'feed': 'sip', 'adjustment': 'split', 'rth_only': True},
+        )
+
+    class _StubSip:
+        name = 'alpaca'
+        feed = 'sip'
+        adjustment = 'split'
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def fetch(self, symbol, timeframe, start=None, end=None):
+            self.calls += 1
+            return two_days
+
+    stub_sip = _StubSip()
+    legacy_cat = DataCatalog(tmp_path / 'legacy_cache', providers={'alpaca': stub_sip})
+    legacy_cat.store.write('alpaca', 'QQQ', Timeframe.M5, two_days, provenance=None)
+    with pytest.raises(DataError, match='provenance mismatch'):
+        legacy_cat.load_bars('QQQ', Timeframe.M5, provider='alpaca')
+    assert stub_sip.calls == 1
+    refreshed = legacy_cat.load_bars('QQQ', Timeframe.M5, provider='alpaca', refresh=True)
+    assert len(refreshed) == len(two_days)
+    assert legacy_cat.store.read_provenance('alpaca', 'QQQ', Timeframe.M5) == {
+        'adjustment': 'split',
+        'feed': 'sip',
+        'rth_only': True,
+    }
+
+    catalog = DataCatalog(tmp_path / 'local_cov')
+    catalog.store.write('local', 'QQQ', Timeframe.M5, two_days, provenance={'rth_only': True})
+    with pytest.raises(DataError, match='Unknown data provider'):
+        catalog.load_bars(
+            'QQQ', Timeframe.H1, start='2025-01-01', end='2025-01-07', provider='local'
+        )

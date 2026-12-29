@@ -1,0 +1,238 @@
+schema_version: '2.0'
+kind: indicator
+name: noise_area_bands
+description: Zarattini, Aziz & Barbon (2024) intraday Noise Area envelope using strictly
+  causal time-of-day absolute return volatility anchored to session open and prior
+  close.
+overlay: true
+params:
+  lookback_days:
+    type: int
+    default: 14
+    min: 5.0
+    max: 60.0
+    step: 1.0
+    description: Prior trading days used in time-of-day volatility average
+  band_mult:
+    type: float
+    default: 1.0
+    min: 0.5
+    max: 2.5
+    step: 0.25
+    description: Multiplier applied to time-of-day sigma envelope
+lets:
+  day_open:
+    kind: indicator
+    name: session_open
+    args:
+      source:
+        kind: series
+        field: open
+  prev_close:
+    kind: mtf
+    timeframe: 1d
+    expr:
+      kind: series
+      field: close
+  safe_day_open:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: day_open
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: day_open
+  abs_ret_open:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: day_open
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: unary
+      op: abs
+      operand:
+        kind: binary
+        op: '-'
+        left:
+          kind: binary
+          op: /
+          left:
+            kind: series
+            field: close
+          right:
+            kind: ref
+            name: safe_day_open
+        right:
+          kind: literal
+          value: 1.0
+  sigma_val:
+    kind: indicator
+    name: tod_avg
+    args:
+      source:
+        kind: ref
+        name: abs_ret_open
+      days:
+        kind: param
+        name: lookback_days
+  anchor_upper:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>='
+      left:
+        kind: ref
+        name: day_open
+      right:
+        kind: ref
+        name: prev_close
+    if_true:
+      kind: ref
+      name: day_open
+    if_false:
+      kind: ref
+      name: prev_close
+  anchor_lower:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: day_open
+      right:
+        kind: ref
+        name: prev_close
+    if_true:
+      kind: ref
+      name: day_open
+    if_false:
+      kind: ref
+      name: prev_close
+  upper_band:
+    kind: binary
+    op: '*'
+    left:
+      kind: ref
+      name: anchor_upper
+    right:
+      kind: binary
+      op: +
+      left:
+        kind: literal
+        value: 1.0
+      right:
+        kind: binary
+        op: '*'
+        left:
+          kind: param
+          name: band_mult
+        right:
+          kind: ref
+          name: sigma_val
+  lower_band:
+    kind: binary
+    op: '*'
+    left:
+      kind: ref
+      name: anchor_lower
+    right:
+      kind: binary
+      op: '-'
+      left:
+        kind: literal
+        value: 1.0
+      right:
+        kind: binary
+        op: '*'
+        left:
+          kind: param
+          name: band_mult
+        right:
+          kind: ref
+          name: sigma_val
+outputs:
+  upper:
+    kind: ref
+    name: upper_band
+  lower:
+    kind: ref
+    name: lower_band
+  sigma:
+    kind: ref
+    name: sigma_val
+  breakout_dir:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: series
+        field: close
+      right:
+        kind: ref
+        name: upper_band
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ternary
+      cond:
+        kind: binary
+        op: <
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: lower_band
+      if_true:
+        kind: literal
+        value: -1.0
+      if_false:
+        kind: literal
+        value: 0.0
+tags:
+- location
+- noise_area
+- tod
+- breakout
+- intraday
+- us_equities
+metadata:
+  role: location
+  timeframes:
+  - 1m
+  - 5m
+  outputs:
+    upper: Upper Noise Area boundary max(session_open, prev_close) * (1 + band_mult
+      * sigma)
+    lower: Lower Noise Area boundary min(session_open, prev_close) * (1 - band_mult
+      * sigma)
+    sigma: Causal time-of-day mean absolute return from session open
+    breakout_dir: +1.0 when close > upper, -1.0 when close < lower, else 0.0
+  pair_with:
+  - volatility
+  - participation
+  - session
+  notes: Half-day-safe via tod_avg keyed by session_minute. Out-of-sample breakout
+    edge can decay in low-volatility mean-reverting regimes; gate with volatility_regime
+    and intraday_volume_pressure.

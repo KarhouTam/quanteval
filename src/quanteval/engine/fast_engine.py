@@ -78,12 +78,7 @@ def _build_session_masks(
 
     if session.flatten_eod:
         flatten_min = rth_end - float(session.flatten_minutes_before_close)
-        dates = idx_et.normalize().asi8
-        is_last_of_day = np.empty(n, dtype=bool)
-        if n > 0:
-            is_last_of_day[:-1] = dates[:-1] != dates[1:]
-            is_last_of_day[-1] = True
-        is_flatten_bar = in_rth & ((mod >= flatten_min) | is_last_of_day)
+        is_flatten_bar = in_rth & (mod >= flatten_min)
     else:
         is_flatten_bar = np.zeros(n, dtype=bool)
 

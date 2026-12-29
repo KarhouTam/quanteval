@@ -70,3 +70,18 @@ tags:
   - volatility
   - intraday
   - us_equities
+metadata:
+  role: location
+  timeframes:
+    - 1m
+    - 5m
+  outputs:
+    basis: Session-resetting US RTH VWAP basis
+    upper: Upper VWAP envelope (VWAP + band_mult * ATR)
+    lower: Lower VWAP envelope (VWAP - band_mult * ATR)
+  pair_with:
+    - trend
+    - participation
+    - oscillator
+    - session
+  notes: Session VWAP with symmetric Wilder ATR envelope; prefer vwap_stdev_bands when volume-weighted standard deviation z-scores are desired.

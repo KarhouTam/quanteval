@@ -96,6 +96,12 @@ class ExprBuilder:
     def ne(self, other: Any) -> ExprBuilder:
         return ExprBuilder(BinaryExpr(op='!=', left=self.node, right=to_expr(other)))
 
+    def __eq__(self, other: Any) -> ExprBuilder:  # type: ignore[override]
+        return self.eq(other)
+
+    def __ne__(self, other: Any) -> ExprBuilder:  # type: ignore[override]
+        return self.ne(other)
+
     def __and__(self, other: Any) -> ExprBuilder:
         return ExprBuilder(BinaryExpr(op='and', left=self.node, right=to_expr(other)))
 
@@ -154,6 +160,10 @@ def lit(value: int | float | bool) -> ExprBuilder:
 
 def log(operand: Any) -> ExprBuilder:
     return ExprBuilder(UnaryExpr(op='log', operand=to_expr(operand)))
+
+
+def sqrt(operand: Any) -> ExprBuilder:
+    return ExprBuilder(UnaryExpr(op='sqrt', operand=to_expr(operand)))
 
 
 def iff(cond: Any, if_true: Any, if_false: Any) -> ExprBuilder:
@@ -329,6 +339,24 @@ class _TABuilder:
         return indicator_call(
             'linreg', source=close if source is None else source, length=length, offset=offset
         )
+
+    def session_open(self, source: Any = None) -> ExprBuilder:
+        return indicator_call('session_open', source=open_ if source is None else source)
+
+    def session_high(self, source: Any = None) -> ExprBuilder:
+        return indicator_call('session_high', source=high if source is None else source)
+
+    def session_low(self, source: Any = None) -> ExprBuilder:
+        return indicator_call('session_low', source=low if source is None else source)
+
+    def session_cumsum(self, source: Any) -> ExprBuilder:
+        return indicator_call('session_cumsum', source=source)
+
+    def opening_range(self, minutes: Any = 15, *, output: str = 'high') -> ExprBuilder:
+        return indicator_call('opening_range', output=output, minutes=minutes)
+
+    def tod_avg(self, source: Any, days: Any = 14) -> ExprBuilder:
+        return indicator_call('tod_avg', source=source, days=days)
 
 
 ta = _TABuilder()

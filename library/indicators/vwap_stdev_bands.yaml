@@ -1,0 +1,386 @@
+schema_version: '2.0'
+kind: indicator
+name: vwap_stdev_bands
+description: Daily-resetting volume-weighted VWAP with shift-stabilized population
+  standard deviation (+/-1s, +/-2s) bands, z-score, and ATR-normalized slope.
+overlay: true
+params:
+  slope_bars:
+    type: int
+    default: 5
+    min: 1.0
+    max: 30.0
+    step: 1.0
+    description: Bars lookback for VWAP slope change
+  atr_len:
+    type: int
+    default: 14
+    min: 5.0
+    max: 50.0
+    step: 1.0
+    description: Wilder ATR lookback for slope normalization
+lets:
+  sess_open:
+    kind: indicator
+    name: session_open
+    args:
+      source:
+        kind: series
+        field: open
+  dx:
+    kind: binary
+    op: '-'
+    left:
+      kind: series
+      field: hlc3
+    right:
+      kind: ref
+      name: sess_open
+  cum_v:
+    kind: indicator
+    name: session_cumsum
+    args:
+      source:
+        kind: series
+        field: volume
+  cum_vdx:
+    kind: indicator
+    name: session_cumsum
+    args:
+      source:
+        kind: binary
+        op: '*'
+        left:
+          kind: ref
+          name: dx
+        right:
+          kind: series
+          field: volume
+  cum_vdx2:
+    kind: indicator
+    name: session_cumsum
+    args:
+      source:
+        kind: binary
+        op: '*'
+        left:
+          kind: binary
+          op: '*'
+          left:
+            kind: ref
+            name: dx
+          right:
+            kind: ref
+            name: dx
+        right:
+          kind: series
+          field: volume
+  safe_cum_v:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: cum_v
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: ref
+      name: cum_v
+    if_false:
+      kind: literal
+      value: 1.0
+  mean_dx:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: cum_v
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: binary
+      op: /
+      left:
+        kind: ref
+        name: cum_vdx
+      right:
+        kind: ref
+        name: safe_cum_v
+    if_false:
+      kind: literal
+      value: 0.0
+  vwap_val:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: cum_v
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: binary
+      op: +
+      left:
+        kind: ref
+        name: sess_open
+      right:
+        kind: ref
+        name: mean_dx
+    if_false:
+      kind: series
+      field: hlc3
+  var_raw:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: cum_v
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: binary
+      op: '-'
+      left:
+        kind: binary
+        op: /
+        left:
+          kind: ref
+          name: cum_vdx2
+        right:
+          kind: ref
+          name: safe_cum_v
+      right:
+        kind: binary
+        op: '*'
+        left:
+          kind: ref
+          name: mean_dx
+        right:
+          kind: ref
+          name: mean_dx
+    if_false:
+      kind: literal
+      value: 0.0
+  var_pos:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: var_raw
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: ref
+      name: var_raw
+    if_false:
+      kind: literal
+      value: 0.0
+  stdev_val:
+    kind: unary
+    op: sqrt
+    operand:
+      kind: ref
+      name: var_pos
+  safe_stdev:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: stdev_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: ref
+      name: stdev_val
+    if_false:
+      kind: literal
+      value: 1.0
+  atr_val:
+    kind: indicator
+    name: atr
+    args:
+      length:
+        kind: param
+        name: atr_len
+  safe_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: atr_val
+  vwap_chg:
+    kind: indicator
+    name: change
+    args:
+      source:
+        kind: ref
+        name: vwap_val
+      length:
+        kind: param
+        name: slope_bars
+outputs:
+  vwap:
+    kind: ref
+    name: vwap_val
+  stdev:
+    kind: ref
+    name: stdev_val
+  upper_1s:
+    kind: binary
+    op: +
+    left:
+      kind: ref
+      name: vwap_val
+    right:
+      kind: ref
+      name: stdev_val
+  lower_1s:
+    kind: binary
+    op: '-'
+    left:
+      kind: ref
+      name: vwap_val
+    right:
+      kind: ref
+      name: stdev_val
+  upper_2s:
+    kind: binary
+    op: +
+    left:
+      kind: ref
+      name: vwap_val
+    right:
+      kind: binary
+      op: '*'
+      left:
+        kind: literal
+        value: 2.0
+      right:
+        kind: ref
+        name: stdev_val
+  lower_2s:
+    kind: binary
+    op: '-'
+    left:
+      kind: ref
+      name: vwap_val
+    right:
+      kind: binary
+      op: '*'
+      left:
+        kind: literal
+        value: 2.0
+      right:
+        kind: ref
+        name: stdev_val
+  zscore:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: stdev_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: binary
+      op: /
+      left:
+        kind: binary
+        op: '-'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: vwap_val
+      right:
+        kind: ref
+        name: safe_stdev
+    if_false:
+      kind: literal
+      value: 0.0
+  slope_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: /
+      left:
+        kind: ref
+        name: vwap_chg
+      right:
+        kind: ref
+        name: safe_atr
+tags:
+- location
+- vwap
+- stdev
+- bands
+- zscore
+- intraday
+- us_equities
+metadata:
+  role: location
+  timeframes:
+  - 1m
+  - 5m
+  outputs:
+    vwap: Daily-resetting volume-weighted average price (hlc3)
+    stdev: Daily volume-weighted population standard deviation around VWAP
+    upper_1s: Upper +1 sigma VWAP band
+    lower_1s: Lower -1 sigma VWAP band
+    upper_2s: Upper +2 sigma VWAP band
+    lower_2s: Lower -2 sigma VWAP band
+    zscore: Distance from VWAP in volume-weighted standard deviations
+    slope_atr: VWAP change over slope_bars normalized by Wilder ATR
+  pair_with:
+  - trend
+  - participation
+  - oscillator
+  - session
+  notes: Uses shift-stabilized variance (dx = hlc3 - session_open) clamped at >= 0.0
+    before sqrt for numerical precision. Gate mean-reversion fades with intraday_trend_regime
+    to avoid fading strong trend days.

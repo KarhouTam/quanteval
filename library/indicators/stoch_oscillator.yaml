@@ -1,0 +1,96 @@
+schema_version: '2.0'
+kind: indicator
+name: stoch_oscillator
+description: Classic smoothed Stochastic Oscillator (14, 3, 3) emitting %K, %D, and %K - %D spread for range-bound timing.
+overlay: false
+params:
+  k_length:
+    type: int
+    default: 14
+    min: 5
+    max: 30
+    step: 1
+    description: Lookback window for raw %K high-low range
+  d_length:
+    type: int
+    default: 3
+    min: 1
+    max: 10
+    step: 1
+    description: SMA smoothing length for %D signal line
+  smooth_k:
+    type: int
+    default: 3
+    min: 1
+    max: 10
+    step: 1
+    description: SMA smoothing length applied to raw %K
+lets:
+  stoch_k:
+    kind: indicator
+    name: stoch
+    output: k
+    args:
+      k_length:
+        kind: param
+        name: k_length
+      d_length:
+        kind: param
+        name: d_length
+      smooth_k:
+        kind: param
+        name: smooth_k
+  stoch_d:
+    kind: indicator
+    name: stoch
+    output: d
+    args:
+      k_length:
+        kind: param
+        name: k_length
+      d_length:
+        kind: param
+        name: d_length
+      smooth_k:
+        kind: param
+        name: smooth_k
+outputs:
+  k:
+    kind: ref
+    name: stoch_k
+  d:
+    kind: ref
+    name: stoch_d
+  spread:
+    kind: binary
+    op: '-'
+    left:
+      kind: ref
+      name: stoch_k
+    right:
+      kind: ref
+      name: stoch_d
+tags:
+  - oscillator
+  - stochastic
+  - timing
+  - mean_reversion
+  - intraday
+  - us_equities
+metadata:
+  role: oscillator
+  timeframes:
+    - 1m
+    - 5m
+    - 1h
+    - 4h
+    - 1d
+  outputs:
+    k: Smoothed Stochastic %K in [0, 100]
+    d: SMA signal line %D of smoothed %K in [0, 100]
+    spread: Oscillator momentum spread (k - d)
+  pair_with:
+    - location
+    - trend
+    - session
+  notes: 'Collinearity warning: Stochastic is strongly correlated with RSI and MACD on short-horizon OHLC bars; do not stack with rsi_pullback or macd_atr_momentum as independent votes.'

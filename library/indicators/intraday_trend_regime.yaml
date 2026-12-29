@@ -1,0 +1,355 @@
+schema_version: '2.0'
+kind: indicator
+name: intraday_trend_regime
+description: Trend strength and balance-vs-expansion regime block combining Wilder
+  ADX/DMI with faster-reacting Choppiness Index (CHOP) and Kaufman Efficiency Ratio
+  (KER).
+overlay: false
+params:
+  adx_len:
+    type: int
+    default: 14
+    min: 5.0
+    max: 50.0
+    step: 1.0
+    description: Wilder ADX/DMI lookback length
+  chop_len:
+    type: int
+    default: 14
+    min: 5.0
+    max: 50.0
+    step: 1.0
+    description: Choppiness Index lookback length
+  er_len:
+    type: int
+    default: 10
+    min: 3.0
+    max: 50.0
+    step: 1.0
+    description: Kaufman Efficiency Ratio lookback length
+lets:
+  adx_val:
+    kind: indicator
+    name: adx
+    args:
+      length:
+        kind: param
+        name: adx_len
+    output: adx
+  plus_di_val:
+    kind: indicator
+    name: adx
+    args:
+      length:
+        kind: param
+        name: adx_len
+    output: plus_di
+  minus_di_val:
+    kind: indicator
+    name: adx
+    args:
+      length:
+        kind: param
+        name: adx_len
+    output: minus_di
+  sum_tr:
+    kind: binary
+    op: '*'
+    left:
+      kind: indicator
+      name: sma
+      args:
+        source:
+          kind: indicator
+          name: tr
+          args: {}
+        length:
+          kind: param
+          name: chop_len
+    right:
+      kind: param
+      name: chop_len
+  hl_rng:
+    kind: binary
+    op: '-'
+    left:
+      kind: indicator
+      name: highest
+      args:
+        source:
+          kind: series
+          field: high
+        length:
+          kind: param
+          name: chop_len
+    right:
+      kind: indicator
+      name: lowest
+      args:
+        source:
+          kind: series
+          field: low
+        length:
+          kind: param
+          name: chop_len
+  safe_hl_rng:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: hl_rng
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: hl_rng
+  chop_ratio_raw:
+    kind: binary
+    op: /
+    left:
+      kind: ref
+      name: sum_tr
+    right:
+      kind: ref
+      name: safe_hl_rng
+  safe_chop_ratio:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: chop_ratio_raw
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: chop_ratio_raw
+  chop_val:
+    kind: ternary
+    cond:
+      kind: binary
+      op: or
+      left:
+        kind: binary
+        op: <=
+        left:
+          kind: ref
+          name: hl_rng
+        right:
+          kind: literal
+          value: 0.0
+      right:
+        kind: binary
+        op: <=
+        left:
+          kind: ref
+          name: sum_tr
+        right:
+          kind: literal
+          value: 0.0
+    if_true:
+      kind: literal
+      value: 50.0
+    if_false:
+      kind: binary
+      op: /
+      left:
+        kind: binary
+        op: '*'
+        left:
+          kind: literal
+          value: 100.0
+        right:
+          kind: unary
+          op: log
+          operand:
+            kind: ref
+            name: safe_chop_ratio
+      right:
+        kind: unary
+        op: log
+        operand:
+          kind: param
+          name: chop_len
+  net_disp:
+    kind: unary
+    op: abs
+    operand:
+      kind: binary
+      op: '-'
+      left:
+        kind: series
+        field: close
+      right:
+        kind: indicator
+        name: shift
+        args:
+          source:
+            kind: series
+            field: close
+          periods:
+            kind: param
+            name: er_len
+  path_len:
+    kind: binary
+    op: '*'
+    left:
+      kind: indicator
+      name: sma
+      args:
+        source:
+          kind: unary
+          op: abs
+          operand:
+            kind: indicator
+            name: change
+            args:
+              source:
+                kind: series
+                field: close
+              length: 1
+        length:
+          kind: param
+          name: er_len
+    right:
+      kind: param
+      name: er_len
+  safe_path_len:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: path_len
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: path_len
+  ker_val:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: path_len
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: /
+      left:
+        kind: ref
+        name: net_disp
+      right:
+        kind: ref
+        name: safe_path_len
+outputs:
+  adx:
+    kind: ref
+    name: adx_val
+  plus_di:
+    kind: ref
+    name: plus_di_val
+  minus_di:
+    kind: ref
+    name: minus_di_val
+  di_spread:
+    kind: binary
+    op: '-'
+    left:
+      kind: ref
+      name: plus_di_val
+    right:
+      kind: ref
+      name: minus_di_val
+  chop:
+    kind: ref
+    name: chop_val
+  ker:
+    kind: ref
+    name: ker_val
+  trend_bias:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: plus_di_val
+      right:
+        kind: ref
+        name: minus_di_val
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ternary
+      cond:
+        kind: binary
+        op: '>'
+        left:
+          kind: ref
+          name: minus_di_val
+        right:
+          kind: ref
+          name: plus_di_val
+      if_true:
+        kind: literal
+        value: -1.0
+      if_false:
+        kind: literal
+        value: 0.0
+tags:
+- trend
+- regime
+- adx
+- dmi
+- chop
+- ker
+- intraday
+- us_equities
+metadata:
+  role: trend
+  timeframes:
+  - 1m
+  - 5m
+  - 1h
+  - 4h
+  - 1d
+  outputs:
+    adx: Wilder Average Directional Index trend strength
+    plus_di: Wilder positive directional indicator (+DI)
+    minus_di: Wilder negative directional indicator (-DI)
+    di_spread: Signed directional spread (plus_di - minus_di)
+    chop: Choppiness Index in [0, 100] (higher = choppy range, lower = trend)
+    ker: Kaufman Efficiency Ratio in [0, 1] (higher = cleaner directional move)
+    trend_bias: +1.0 when plus_di > minus_di, -1.0 when below, else 0.0
+  pair_with:
+  - location
+  - volatility
+  - oscillator
+  - session
+  notes: Pairs slower double-Wilder ADX/DMI with faster-reacting CHOP and KER so 5m
+    strategies detect transitions between trend expansion and lunch chop.

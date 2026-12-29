@@ -1,0 +1,291 @@
+schema_version: '2.0'
+kind: indicator
+name: overnight_gap
+description: Overnight gap magnitude in decimal return and prior-day daily ATR units,
+  prior-range open flag, and strictly causal intraday gap-fill tracker.
+overlay: false
+params:
+  daily_atr_len:
+    type: int
+    default: 14
+    min: 5.0
+    max: 50.0
+    step: 1.0
+    description: Prior-day daily Wilder ATR lookback length
+lets:
+  day_open_val:
+    kind: indicator
+    name: session_open
+    args:
+      source:
+        kind: series
+        field: open
+  day_high_val:
+    kind: indicator
+    name: session_high
+    args:
+      source:
+        kind: series
+        field: high
+  day_low_val:
+    kind: indicator
+    name: session_low
+    args:
+      source:
+        kind: series
+        field: low
+  prev_high_val:
+    kind: mtf
+    timeframe: 1d
+    expr:
+      kind: series
+      field: high
+  prev_low_val:
+    kind: mtf
+    timeframe: 1d
+    expr:
+      kind: series
+      field: low
+  prev_close_val:
+    kind: mtf
+    timeframe: 1d
+    expr:
+      kind: series
+      field: close
+  daily_atr_val:
+    kind: mtf
+    timeframe: 1d
+    expr:
+      kind: indicator
+      name: atr
+      args:
+        length:
+          kind: param
+          name: daily_atr_len
+  gap_raw:
+    kind: binary
+    op: '-'
+    left:
+      kind: ref
+      name: day_open_val
+    right:
+      kind: ref
+      name: prev_close_val
+  safe_prev_close:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: prev_close_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: prev_close_val
+  safe_daily_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: daily_atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: daily_atr_val
+  gap_up_filled:
+    kind: binary
+    op: and
+    left:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: day_open_val
+      right:
+        kind: ref
+        name: prev_close_val
+    right:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: day_low_val
+      right:
+        kind: ref
+        name: prev_close_val
+  gap_down_filled:
+    kind: binary
+    op: and
+    left:
+      kind: binary
+      op: <
+      left:
+        kind: ref
+        name: day_open_val
+      right:
+        kind: ref
+        name: prev_close_val
+    right:
+      kind: binary
+      op: '>='
+      left:
+        kind: ref
+        name: day_high_val
+      right:
+        kind: ref
+        name: prev_close_val
+  gap_flat:
+    kind: binary
+    op: ==
+    left:
+      kind: ref
+      name: day_open_val
+    right:
+      kind: ref
+      name: prev_close_val
+outputs:
+  day_open:
+    kind: ref
+    name: day_open_val
+  prev_close:
+    kind: ref
+    name: prev_close_val
+  gap_pct:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: prev_close_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: /
+      left:
+        kind: ref
+        name: gap_raw
+      right:
+        kind: ref
+        name: safe_prev_close
+  gap_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: daily_atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: /
+      left:
+        kind: ref
+        name: gap_raw
+      right:
+        kind: ref
+        name: safe_daily_atr
+  inside_prev_range:
+    kind: ternary
+    cond:
+      kind: binary
+      op: and
+      left:
+        kind: binary
+        op: '>='
+        left:
+          kind: ref
+          name: day_open_val
+        right:
+          kind: ref
+          name: prev_low_val
+      right:
+        kind: binary
+        op: <=
+        left:
+          kind: ref
+          name: day_open_val
+        right:
+          kind: ref
+          name: prev_high_val
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+  gap_filled:
+    kind: ternary
+    cond:
+      kind: binary
+      op: or
+      left:
+        kind: binary
+        op: or
+        left:
+          kind: ref
+          name: gap_up_filled
+        right:
+          kind: ref
+          name: gap_down_filled
+      right:
+        kind: ref
+        name: gap_flat
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+tags:
+- location
+- gap
+- overnight
+- mtf
+- intraday
+- us_equities
+metadata:
+  role: location
+  timeframes:
+  - 1m
+  - 5m
+  - 1h
+  - 4h
+  outputs:
+    day_open: Current RTH session opening price
+    prev_close: Strictly causal prior-day closing price
+    gap_pct: Overnight gap as decimal return (day_open - prev_close) / prev_close
+    gap_atr: Overnight gap normalized by prior-day daily ATR
+    inside_prev_range: 1.0 if today opened inside [prev_low, prev_high], else 0.0
+    gap_filled: 1.0 once causal session range has touched prev_close, else 0.0
+  pair_with:
+  - trend
+  - participation
+  - volatility
+  - session
+  notes: Exact on RTH OHLCV bars without requiring extended-hours pre-market data;
+    requires an intraday base timeframe strictly finer than 1d.

@@ -1,0 +1,259 @@
+schema_version: '2.0'
+kind: strategy
+name: qqq_5m_orb_rvol_regime
+description: 5m QQQ/SPY Opening Range Breakout qualified by VWAP alignment, time-of-day cumulative RVOL, and daily ATR range exhaustion with ATR SL/TP and EOD flatten.
+symbols:
+  - QQQ
+  - SPY
+timeframe: 5m
+params:
+  or_minutes:
+    type: int
+    default: 15
+    min: 5
+    max: 60
+    step: 5
+    description: Opening range duration in minutes from 09:30 ET
+  rvol_days:
+    type: int
+    default: 10
+    min: 5
+    max: 30
+    step: 1
+    description: Prior trading days averaged for time-of-day cumulative RVOL
+  daily_atr_len:
+    type: int
+    default: 10
+    min: 5
+    max: 30
+    step: 1
+    description: Prior-day daily Wilder ATR length for range exhaustion
+  rvol_min:
+    type: float
+    default: 1.0
+    min: 0.5
+    max: 2.5
+    step: 0.1
+    description: Minimum time-of-day cumulative RVOL threshold
+  max_adr:
+    type: float
+    default: 0.85
+    min: 0.4
+    max: 1.5
+    step: 0.05
+    description: Maximum fraction of daily ATR consumed before rejecting new breakouts
+lets:
+  or_high:
+    kind: indicator
+    name: opening_range_levels
+    output: or_high
+    args:
+      or_minutes:
+        kind: param
+        name: or_minutes
+      daily_atr_len:
+        kind: param
+        name: daily_atr_len
+  or_low:
+    kind: indicator
+    name: opening_range_levels
+    output: or_low
+    args:
+      or_minutes:
+        kind: param
+        name: or_minutes
+      daily_atr_len:
+        kind: param
+        name: daily_atr_len
+  or_ready:
+    kind: indicator
+    name: opening_range_levels
+    output: ready
+    args:
+      or_minutes:
+        kind: param
+        name: or_minutes
+      daily_atr_len:
+        kind: param
+        name: daily_atr_len
+  session_vwap:
+    kind: indicator
+    name: vwap_stdev_bands
+    output: vwap
+    args: {}
+  cum_rvol:
+    kind: indicator
+    name: tod_rvol
+    output: cum_rvol
+    args:
+      lookback_days:
+        kind: param
+        name: rvol_days
+  adr_consumed:
+    kind: indicator
+    name: intraday_range_exhaustion
+    output: adr_consumed
+    args:
+      daily_atr_len:
+        kind: param
+        name: daily_atr_len
+  orb_gate:
+    kind: binary
+    op: and
+    left:
+      kind: binary
+      op: and
+      left:
+        kind: binary
+        op: '>'
+        left:
+          kind: ref
+          name: or_ready
+        right:
+          kind: literal
+          value: 0.5
+      right:
+        kind: binary
+        op: '>='
+        left:
+          kind: ref
+          name: cum_rvol
+        right:
+          kind: param
+          name: rvol_min
+    right:
+      kind: binary
+      op: '<'
+      left:
+        kind: ref
+        name: adr_consumed
+      right:
+        kind: param
+        name: max_adr
+long_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: ref
+      name: orb_gate
+    right:
+      kind: binary
+      op: '>'
+      left:
+        kind: series
+        field: close
+      right:
+        kind: ref
+        name: or_high
+  right:
+    kind: binary
+    op: '>'
+    left:
+      kind: series
+      field: close
+    right:
+      kind: ref
+      name: session_vwap
+long_exit:
+  kind: indicator
+  name: crossunder
+  args:
+    a:
+      kind: series
+      field: close
+    b:
+      kind: ref
+      name: session_vwap
+short_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: ref
+      name: orb_gate
+    right:
+      kind: binary
+      op: '<'
+      left:
+        kind: series
+        field: close
+      right:
+        kind: ref
+        name: or_low
+  right:
+    kind: binary
+    op: '<'
+    left:
+      kind: series
+      field: close
+    right:
+      kind: ref
+      name: session_vwap
+short_exit:
+  kind: indicator
+  name: crossover
+  args:
+    a:
+      kind: series
+      field: close
+    b:
+      kind: ref
+      name: session_vwap
+plots:
+  OR High:
+    kind: ref
+    name: or_high
+  OR Low:
+    kind: ref
+    name: or_low
+  Session VWAP:
+    kind: ref
+    name: session_vwap
+risk:
+  stop_loss_atr_mult: 2.0
+  take_profit_atr_mult: 3.5
+  atr_length: 14
+  position_size_pct: 1.0
+  allow_short: true
+  reverse_on_opposite: true
+  intrabar_fill_policy: conservative
+session:
+  timezone: America/New_York
+  rth_only: true
+  rth_start: '09:30'
+  rth_end: '16:00'
+  entry_start: '09:45'
+  entry_end: '15:30'
+  flatten_eod: true
+  flatten_minutes_before_close: 10
+costs:
+  commission_per_share: 0.0
+  commission_bps: 0.0
+  slippage_bps: 1.0
+  min_commission: 0.0
+tags:
+  - intraday
+  - 5m
+  - orb
+  - opening_range
+  - rvol
+  - vwap
+  - adr
+  - qqq
+  - spy
+metadata:
+  archetype: opening_range_breakout
+  uses_indicators:
+    - opening_range_levels
+    - vwap_stdev_bands
+    - tod_rvol
+    - intraday_range_exhaustion
+  roles_combined:
+    - location
+    - participation
+    - volatility

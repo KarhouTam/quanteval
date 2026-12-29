@@ -7,7 +7,7 @@ from quanteval.data.providers import (
     YFinanceProvider,
     load_ohlcv_file,
 )
-from quanteval.data.resampler import filter_rth, infer_timeframe, resample_bars
+from quanteval.data.resampler import filter_rth, infer_bar_minutes, infer_timeframe, resample_bars
 from quanteval.data.store import ParquetBarStore
 
 __all__ = [
@@ -17,6 +17,7 @@ __all__ = [
     'ParquetBarStore',
     'YFinanceProvider',
     'filter_rth',
+    'infer_bar_minutes',
     'infer_timeframe',
     'load_ohlcv_file',
     'resample_bars',

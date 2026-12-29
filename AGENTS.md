@@ -15,7 +15,7 @@ QuantEval (`quanteval`) is a Python 3.11+ toolkit for US equities and options (`
   - `exceptions.py`: Typed exceptions (`QuantEvalError`, `DataError`, `DSLError`, `CompilationError`, `ExecutionError`, `ParityError`, `OptionPricingError`, `GateError`).
   - `data/`: `resampler.py` (`filter_rth`, `resample_bars`, `infer_timeframe`), `providers.py` (`YFinanceProvider`, `AlpacaProvider`, `LocalFileProvider`, `load_ohlcv_file`), `store.py` (`ParquetBarStore`), `catalog.py` (`DataCatalog`).
   - `dsl/`: `expr.py` (typed `Expr` AST), `spec.py` (`ParamSpec`, `EscapeHatchSpec`, `IndicatorSpec`, `StrategySpec`), `builder.py` (fluent `ta`, `mtf`, `param`, `ref`, series helpers), `registry.py` (`ComponentRegistry`, `DEFAULT_REGISTRY`), `schema.py` (`export_json_schemas`).
-  - `indicators/`: `primitives.py` (38 Pine v6-exact vectorized primitives, `BUILTIN_INDICATORS`, `call_builtin_indicator`), `evaluator.py` (`DSLEvaluator`, `StrategyEvaluation`).
+  - `indicators/`: `primitives.py` (44 Pine v6-exact vectorized primitives, `BUILTIN_INDICATORS`, `call_builtin_indicator`), `evaluator.py` (`DSLEvaluator`, `StrategyEvaluation`).
   - `engine/`: `fast_engine.py` (`FastBacktestEngine`), `metrics.py` (`compute_performance_summary`).
   - `pine/`: `pine_compiler.py` (`PineV6Compiler`), `pyne_compiler.py` (`PyneCoreCompiler`), `pyne_backend.py` (`PyneCoreBackend`), `validator.py` (`PineV6Validator`, `PineValidationResult`), `parity.py` (`TradingViewParityChecker`).
   - `options/`: `black_scholes.py` (`OptionGreeks`, `bs_price`, `bs_greeks`, `solve_strike_for_delta`, `estimate_realized_vol`), `overlay.py` (`BaseOptionModel`, `BlackScholesOptionOverlay`).

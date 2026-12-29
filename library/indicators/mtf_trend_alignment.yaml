@@ -1,0 +1,217 @@
+schema_version: '2.0'
+kind: indicator
+name: mtf_trend_alignment
+description: Strictly causal higher-timeframe 1h and 1d EMA trend alignment block
+  emitting numeric bullish flags and a combined alignment score (+2 / 0 / -2).
+overlay: false
+params:
+  htf_1h_ema:
+    type: int
+    default: 10
+    min: 3.0
+    max: 100.0
+    step: 1.0
+    description: 1h higher-timeframe EMA lookback length
+  htf_1d_ema:
+    type: int
+    default: 10
+    min: 3.0
+    max: 200.0
+    step: 1.0
+    description: 1d higher-timeframe EMA lookback length
+lets:
+  h1_diff:
+    kind: mtf
+    timeframe: 1h
+    expr:
+      kind: binary
+      op: '-'
+      left:
+        kind: series
+        field: close
+      right:
+        kind: indicator
+        name: ema
+        args:
+          source:
+            kind: series
+            field: close
+          length:
+            kind: param
+            name: htf_1h_ema
+  d1_diff:
+    kind: mtf
+    timeframe: 1d
+    expr:
+      kind: binary
+      op: '-'
+      left:
+        kind: series
+        field: close
+      right:
+        kind: indicator
+        name: ema
+        args:
+          source:
+            kind: series
+            field: close
+          length:
+            kind: param
+            name: htf_1d_ema
+  h1_valid:
+    kind: binary
+    op: or
+    left:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: h1_diff
+      right:
+        kind: literal
+        value: 0.0
+    right:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: h1_diff
+      right:
+        kind: literal
+        value: 0.0
+  d1_valid:
+    kind: binary
+    op: or
+    left:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: d1_diff
+      right:
+        kind: literal
+        value: 0.0
+    right:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: d1_diff
+      right:
+        kind: literal
+        value: 0.0
+  h1_sign:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: h1_diff
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: -1.0
+  d1_sign:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: d1_diff
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: -1.0
+outputs:
+  h1_bull:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: h1_diff
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+  d1_bull:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: d1_diff
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+  alignment_score:
+    kind: ternary
+    cond:
+      kind: binary
+      op: and
+      left:
+        kind: ref
+        name: h1_valid
+      right:
+        kind: ref
+        name: d1_valid
+    if_true:
+      kind: binary
+      op: +
+      left:
+        kind: ref
+        name: h1_sign
+      right:
+        kind: ref
+        name: d1_sign
+    if_false:
+      kind: literal
+      value: 0.0
+tags:
+- trend
+- mtf
+- alignment
+- ema
+- intraday
+- us_equities
+metadata:
+  role: trend
+  timeframes:
+  - 1m
+  - 5m
+  outputs:
+    h1_bull: 1.0 when causal completed 1h close > 1h EMA, else 0.0
+    d1_bull: 1.0 when causal completed 1d close > 1d EMA, else 0.0
+    alignment_score: +2.0 both bull, 0.0 mixed/warmup, -2.0 both bear
+  pair_with:
+  - location
+  - oscillator
+  - participation
+  - session
+  notes: Anchored to 09:30 ET bars and strictly causal across 1h and 1d feeds; requires
+    an intraday base timeframe strictly finer than 1h.

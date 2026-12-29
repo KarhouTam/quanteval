@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from quanteval.data.providers import slice_ohlcv_frame
 from quanteval.exceptions import DataError
 from quanteval.types import REQUIRED_OHLCV_COLUMNS, Timeframe, validate_ohlcv_frame
+
+_PROVENANCE_META_KEY = b'quanteval:provenance'
 
 
 def _sanitize_segment(value: str, label: str) -> str:
@@ -46,19 +51,49 @@ class ParquetBarStore:
             raise DataError(f'Failed reading cached Parquet file {path}: {exc}') from exc
         return validate_ohlcv_frame(raw, require_tz=True)[list(REQUIRED_OHLCV_COLUMNS)]
 
+    def read_provenance(
+        self, provider: str, symbol: str, timeframe: Timeframe | str
+    ) -> dict[str, Any]:
+        """Return stored provenance metadata (feed, adjustment, rth_only) for a cached file."""
+        path = self.path_for(provider, symbol, timeframe)
+        if not path.is_file():
+            return {}
+        try:
+            schema = pq.read_schema(path)
+        except Exception:
+            return {}
+        meta = schema.metadata or {}
+        raw = meta.get(_PROVENANCE_META_KEY)
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw.decode('utf-8'))
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
     def write(
         self,
         provider: str,
         symbol: str,
         timeframe: Timeframe | str,
         df: pd.DataFrame,
+        *,
+        provenance: dict[str, Any] | None = None,
     ) -> Path:
         cleaned = validate_ohlcv_frame(df, require_tz=True)[list(REQUIRED_OHLCV_COLUMNS)]
         path = self.path_for(provider, symbol, timeframe)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = path.with_suffix('.parquet.tmp')
         try:
-            cleaned.to_parquet(tmp_path, engine='pyarrow')
+            table = pa.Table.from_pandas(cleaned)
+            if provenance:
+                existing_meta = dict(table.schema.metadata or {})
+                existing_meta[_PROVENANCE_META_KEY] = json.dumps(provenance, sort_keys=True).encode(
+                    'utf-8'
+                )
+                table = table.replace_schema_metadata(existing_meta)
+            pq.write_table(table, tmp_path)
             os.replace(tmp_path, path)
         except Exception as exc:
             if tmp_path.exists():
@@ -72,16 +107,29 @@ class ParquetBarStore:
         symbol: str,
         timeframe: Timeframe | str,
         df: pd.DataFrame,
+        *,
+        provenance: dict[str, Any] | None = None,
     ) -> pd.DataFrame:
         incoming = validate_ohlcv_frame(df, require_tz=True)[list(REQUIRED_OHLCV_COLUMNS)]
+        final_prov = dict(provenance) if provenance else None
         if self.exists(provider, symbol, timeframe):
+            existing_prov = self.read_provenance(provider, symbol, timeframe)
+            if final_prov and existing_prov != final_prov:
+                tf = Timeframe.parse(timeframe)
+                raise DataError(
+                    f'Cache provenance mismatch for {provider}/{symbol.upper()}/{tf.value}: '
+                    f'existing={existing_prov}, incoming={final_prov}. '
+                    'Use refresh=True or a separate provider namespace.'
+                )
+            if existing_prov and not final_prov:
+                final_prov = existing_prov
             existing = self.read(provider, symbol, timeframe)
             combined = pd.concat([existing, incoming], axis=0)
             combined = combined[~combined.index.duplicated(keep='last')].sort_index()
             merged = validate_ohlcv_frame(combined, require_tz=True)[list(REQUIRED_OHLCV_COLUMNS)]
         else:
             merged = incoming
-        self.write(provider, symbol, timeframe, merged)
+        self.write(provider, symbol, timeframe, merged, provenance=final_prov)
         return merged
 
     def slice(

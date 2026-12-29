@@ -1,0 +1,151 @@
+schema_version: '2.0'
+kind: indicator
+name: tod_rvol
+description: Half-day-safe time-of-day normalized cumulative RVOL and bar-level TOD RVOL using session_cumsum and strictly causal tod_avg.
+overlay: false
+params:
+  lookback_days:
+    type: int
+    default: 14
+    min: 3
+    max: 60
+    step: 1
+    description: Prior trading days averaged per US/Eastern session minute
+lets:
+  c_vol:
+    kind: indicator
+    name: session_cumsum
+    args:
+      source:
+        kind: series
+        field: volume
+  avg_c_vol:
+    kind: indicator
+    name: tod_avg
+    args:
+      source:
+        kind: ref
+        name: c_vol
+      days:
+        kind: param
+        name: lookback_days
+  avg_b_vol:
+    kind: indicator
+    name: tod_avg
+    args:
+      source:
+        kind: series
+        field: volume
+      days:
+        kind: param
+        name: lookback_days
+  safe_avg_c_vol:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: avg_c_vol
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: avg_c_vol
+  safe_avg_b_vol:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: avg_b_vol
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: avg_b_vol
+outputs:
+  cum_vol:
+    kind: ref
+    name: c_vol
+  avg_cum_vol:
+    kind: ref
+    name: avg_c_vol
+  cum_rvol:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: avg_c_vol
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: '/'
+      left:
+        kind: ref
+        name: c_vol
+      right:
+        kind: ref
+        name: safe_avg_c_vol
+  bar_rvol:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: avg_b_vol
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: '/'
+      left:
+        kind: series
+        field: volume
+      right:
+        kind: ref
+        name: safe_avg_b_vol
+tags:
+  - participation
+  - volume
+  - rvol
+  - tod
+  - intraday
+  - us_equities
+metadata:
+  role: participation
+  timeframes:
+    - 1m
+    - 5m
+  outputs:
+    cum_vol: Causal daily-resetting cumulative session volume
+    avg_cum_vol: Prior-days average cumulative session volume at the same session_minute
+    cum_rvol: Time-of-day normalized cumulative RVOL (cum_vol / avg_cum_vol)
+    bar_rvol: Time-of-day normalized single-bar RVOL (volume / tod_avg(volume, lookback_days))
+  pair_with:
+    - location
+    - trend
+    - volatility
+    - session
+  notes: Eliminates the intraday U-shaped volume distortion of rolling rel_vol(20) and preserves afternoon buckets across US half-days (09:30-13:00 ET).

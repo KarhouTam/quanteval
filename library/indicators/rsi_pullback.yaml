@@ -1,0 +1,122 @@
+schema_version: '2.0'
+kind: indicator
+name: rsi_pullback
+description: Dual-horizon Connors RSI(2) and standard RSI(14) pullback timing indicator with numeric oversold/overbought trigger flags.
+overlay: false
+params:
+  fast_len:
+    type: int
+    default: 2
+    min: 2
+    max: 7
+    step: 1
+    description: Fast Connors RSI lookback length for pullback timing
+  slow_len:
+    type: int
+    default: 14
+    min: 7
+    max: 30
+    step: 1
+    description: Slow standard RSI lookback length for broader momentum context
+  os_thresh:
+    type: float
+    default: 15.0
+    min: 5.0
+    max: 35.0
+    step: 2.5
+    description: Fast RSI oversold pullback threshold
+  ob_thresh:
+    type: float
+    default: 85.0
+    min: 65.0
+    max: 95.0
+    step: 2.5
+    description: Fast RSI overbought pullback threshold
+lets:
+  fast_rsi:
+    kind: indicator
+    name: rsi
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: fast_len
+  slow_rsi:
+    kind: indicator
+    name: rsi
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: slow_len
+outputs:
+  rsi_fast:
+    kind: ref
+    name: fast_rsi
+  rsi_slow:
+    kind: ref
+    name: slow_rsi
+  oversold_pullback:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<'
+      left:
+        kind: ref
+        name: fast_rsi
+      right:
+        kind: param
+        name: os_thresh
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+  overbought_pullback:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: fast_rsi
+      right:
+        kind: param
+        name: ob_thresh
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+tags:
+  - oscillator
+  - rsi
+  - pullback
+  - mean_reversion
+  - timing
+  - intraday
+  - us_equities
+metadata:
+  role: oscillator
+  timeframes:
+    - 1m
+    - 5m
+    - 1h
+    - 4h
+    - 1d
+  outputs:
+    rsi_fast: Fast Wilder RSI(fast_len) for short-horizon pullback timing
+    rsi_slow: Standard Wilder RSI(slow_len) for medium-horizon momentum context
+    oversold_pullback: 1.0 when rsi_fast < os_thresh, else 0.0
+    overbought_pullback: 1.0 when rsi_fast > ob_thresh, else 0.0
+  pair_with:
+    - location
+    - trend
+    - session
+  notes: Use strictly for entry timing inside an established Location and Trend/Regime bias. Do not stack with macd_atr_momentum or stoch_oscillator as independent votes.

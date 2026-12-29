@@ -1,0 +1,195 @@
+schema_version: '2.0'
+kind: indicator
+name: macd_atr_momentum
+description: Pine-exact MACD (12, 26, 9) with scale-invariant ATR-normalized histogram (hist_atr) and rising-histogram flag.
+overlay: false
+params:
+  fast:
+    type: int
+    default: 12
+    min: 5
+    max: 24
+    step: 1
+    description: Fast EMA length for MACD
+  slow:
+    type: int
+    default: 26
+    min: 14
+    max: 52
+    step: 2
+    description: Slow EMA length for MACD
+  signal:
+    type: int
+    default: 9
+    min: 3
+    max: 20
+    step: 1
+    description: Signal EMA smoothing length for MACD
+  atr_len:
+    type: int
+    default: 14
+    min: 5
+    max: 50
+    step: 1
+    description: Wilder ATR lookback for scale-invariant histogram normalization
+lets:
+  macd_val:
+    kind: indicator
+    name: macd
+    output: macd
+    args:
+      source:
+        kind: series
+        field: close
+      fast:
+        kind: param
+        name: fast
+      slow:
+        kind: param
+        name: slow
+      signal:
+        kind: param
+        name: signal
+  sig_val:
+    kind: indicator
+    name: macd
+    output: signal
+    args:
+      source:
+        kind: series
+        field: close
+      fast:
+        kind: param
+        name: fast
+      slow:
+        kind: param
+        name: slow
+      signal:
+        kind: param
+        name: signal
+  hist_val:
+    kind: indicator
+    name: macd
+    output: hist
+    args:
+      source:
+        kind: series
+        field: close
+      fast:
+        kind: param
+        name: fast
+      slow:
+        kind: param
+        name: slow
+      signal:
+        kind: param
+        name: signal
+  hist_prev:
+    kind: indicator
+    name: shift
+    args:
+      source:
+        kind: ref
+        name: hist_val
+      periods: 1
+  atr_val:
+    kind: indicator
+    name: atr
+    args:
+      length:
+        kind: param
+        name: atr_len
+  safe_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: atr_val
+outputs:
+  macd:
+    kind: ref
+    name: macd_val
+  signal:
+    kind: ref
+    name: sig_val
+  hist:
+    kind: ref
+    name: hist_val
+  hist_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: '/'
+      left:
+        kind: ref
+        name: hist_val
+      right:
+        kind: ref
+        name: safe_atr
+  hist_rising:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: hist_val
+      right:
+        kind: ref
+        name: hist_prev
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+tags:
+  - oscillator
+  - macd
+  - momentum
+  - atr
+  - timing
+  - intraday
+  - us_equities
+metadata:
+  role: oscillator
+  timeframes:
+    - 1m
+    - 5m
+    - 1h
+    - 4h
+    - 1d
+  outputs:
+    macd: MACD line (EMA(fast) - EMA(slow))
+    signal: MACD signal line (EMA(macd, signal))
+    hist: Pine-exact MACD histogram (macd - signal)
+    hist_atr: Scale-invariant ATR-normalized MACD histogram (hist / atr(atr_len))
+    hist_rising: 1.0 when hist > hist[1], else 0.0
+  pair_with:
+    - location
+    - trend
+    - volatility
+  notes: Pine-exact MACD histogram (macd - signal, not 2x). Highly collinear with rsi_pullback and stoch_oscillator; do not stack multiple oscillators as independent votes.

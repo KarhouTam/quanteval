@@ -286,13 +286,20 @@ class AlpacaProvider:
 
     _VALID_FEEDS: frozenset[str] = frozenset({'iex', 'sip'})
     _VALID_ADJUSTMENTS: frozenset[str] = frozenset({'split', 'all', 'raw'})
+    _DEFAULT_LOOKBACK_DAYS: dict[Timeframe, int] = {
+        Timeframe.M1: 7,
+        Timeframe.M5: 60,
+        Timeframe.H1: 180,
+        Timeframe.H4: 365,
+        Timeframe.D1: 365,
+    }
 
     def __init__(
         self,
         *,
         api_key: str | None = None,
         api_secret: str | None = None,
-        feed: str = 'iex',
+        feed: str = 'sip',
         adjustment: str = 'split',
         rth_only: bool = True,
         base_url: str = 'https://data.alpaca.markets/v2',
@@ -385,38 +392,63 @@ class AlpacaProvider:
             'Accept': 'application/json',
         }
 
+        derive_from_30m = tf in (Timeframe.H1, Timeframe.H4) or (
+            tf is Timeframe.D1 and self.rth_only
+        )
+        req_tf = '30Min' if derive_from_30m else tf.alpaca_timeframe
         params: dict[str, str] = {
-            'timeframe': tf.alpaca_timeframe,
+            'timeframe': req_tf,
             'feed': self.feed,
             'adjustment': self.adjustment,
             'limit': str(self.limit),
         }
         start_ts = _parse_bound(start, is_end=False)
         end_ts = _parse_bound(end, is_end=True)
-        if start_ts is not None:
-            params['start'] = (
-                start_ts.tz_convert('UTC').isoformat(timespec='seconds').replace('+00:00', 'Z')
-            )
-        if end_ts is not None:
-            params['end'] = (
-                end_ts.tz_convert('UTC').isoformat(timespec='seconds').replace('+00:00', 'Z')
-            )
+        if start_ts is None:
+            anchor_end = end_ts if end_ts is not None else pd.Timestamp.now(tz=US_EASTERN)
+            start_ts = anchor_end - pd.Timedelta(days=self._DEFAULT_LOOKBACK_DAYS[tf])
 
         endpoint = f'{self.base_url}/stocks/{urllib.parse.quote(sym)}/bars'
-        bars: list[dict[str, Any]] = []
-        seen_tokens: set[str] = set()
 
-        while True:
-            url = f'{endpoint}?{urllib.parse.urlencode(params)}'
-            payload = self._request_page(url, headers)
-            page_bars = payload.get('bars') or []
-            bars.extend(page_bars)
+        def _fetch_all_pages(
+            req_start: pd.Timestamp | None, req_end: pd.Timestamp | None
+        ) -> list[dict[str, Any]]:
+            page_params = dict(params)
+            if req_start is not None:
+                page_params['start'] = (
+                    req_start.tz_convert('UTC').isoformat(timespec='seconds').replace('+00:00', 'Z')
+                )
+            if req_end is not None:
+                page_params['end'] = (
+                    req_end.tz_convert('UTC').isoformat(timespec='seconds').replace('+00:00', 'Z')
+                )
+            collected: list[dict[str, Any]] = []
+            seen_tokens: set[str] = set()
+            while True:
+                url = f'{endpoint}?{urllib.parse.urlencode(page_params)}'
+                payload = self._request_page(url, headers)
+                collected.extend(payload.get('bars') or [])
+                next_token = payload.get('next_page_token')
+                if not next_token or next_token in seen_tokens:
+                    break
+                seen_tokens.add(next_token)
+                page_params['page_token'] = next_token
+            return collected
 
-            next_token = payload.get('next_page_token')
-            if not next_token or next_token in seen_tokens:
-                break
-            seen_tokens.add(next_token)
-            params['page_token'] = next_token
+        try:
+            bars = _fetch_all_pages(start_ts, end_ts)
+        except DataError as exc:
+            if self.feed == 'sip' and 'HTTP 403' in str(exc) and 'recent sip' in str(exc).lower():
+                clamped_end = pd.Timestamp.now(tz='UTC') - pd.Timedelta(minutes=16)
+                warnings.warn(
+                    'Alpaca account does not permit recent SIP data (15-min free-tier delay); '
+                    f'clamping end timestamp to {clamped_end.isoformat()}.',
+                    UserWarning,
+                    stacklevel=2,
+                )
+                bars = _fetch_all_pages(start_ts, clamped_end)
+            else:
+                raise
 
         if not bars:
             raise DataError(f'Alpaca returned no bars for {sym} ({tf.value})')
@@ -433,8 +465,8 @@ class AlpacaProvider:
         )
         df = validate_ohlcv_frame(raw, require_tz=True)[list(REQUIRED_OHLCV_COLUMNS)]
 
-        if tf is Timeframe.H4:
-            df = resample_bars(df, Timeframe.H4, rth_only=self.rth_only)
+        if derive_from_30m:
+            df = resample_bars(df, tf, rth_only=self.rth_only)
         elif tf.is_intraday and self.rth_only:
             df = filter_rth(df)
             if df.empty:

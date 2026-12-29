@@ -62,6 +62,37 @@ def _hlc3(data: pd.DataFrame) -> pd.Series:
     ) / 3.0
 
 
+def _et_session_dates(index: pd.Index) -> pd.Series | None:
+    if not isinstance(index, pd.DatetimeIndex):
+        return None
+    idx_et = index.tz_convert(US_EASTERN) if index.tz is not None else index
+    return pd.Series(idx_et.normalize(), index=index)
+
+
+def _et_session_minutes(index: pd.Index) -> np.ndarray:
+    if not isinstance(index, pd.DatetimeIndex):
+        return np.arange(len(index), dtype=float)
+    idx_et = index.tz_convert(US_EASTERN) if index.tz is not None else index
+    return (
+        idx_et.hour.to_numpy(dtype=float) * 60.0
+        + idx_et.minute.to_numpy(dtype=float)
+        + idx_et.second.to_numpy(dtype=float) / 60.0
+        - 570.0
+    )
+
+
+def _is_new_session_mask(index: pd.Index) -> np.ndarray:
+    n = len(index)
+    if n == 0:
+        return np.zeros(0, dtype=bool)
+    dates = _et_session_dates(index)
+    if dates is None:
+        mask = np.zeros(n, dtype=bool)
+        mask[0] = True
+        return mask
+    return (dates != dates.shift(1)).to_numpy(dtype=bool)
+
+
 # ---------------------------------------------------------------------------
 # Moving Averages
 # ---------------------------------------------------------------------------
@@ -722,6 +753,147 @@ def linreg(source: pd.Series, length: int = 20, offset: int = 0) -> pd.Series:
 
 
 # ---------------------------------------------------------------------------
+# Intraday Session & Time-of-Day Primitives
+# ---------------------------------------------------------------------------
+
+
+def session_open(data: pd.DataFrame, source: pd.Series | None = None) -> pd.Series:
+    """First bar value of ``source`` for each America/New_York trading day."""
+    src = data['open'].astype(float) if source is None else source.astype(float)
+    size = len(src)
+    if size == 0:
+        return pd.Series(np.empty(0, dtype=float), index=data.index, dtype=float)
+    is_new = _is_new_session_mask(data.index)
+    arr = src.to_numpy(dtype=float, copy=False)
+    first_pos = np.maximum.accumulate(np.where(is_new, np.arange(size), 0))
+    return pd.Series(arr[first_pos], index=data.index, dtype=float)
+
+
+def session_high(data: pd.DataFrame, source: pd.Series | None = None) -> pd.Series:
+    """Causal daily-resetting running maximum of ``source``."""
+    src = data['high'].astype(float) if source is None else source.astype(float)
+    vals = src.tolist()
+    size = len(vals)
+    out = np.full(size, np.nan, dtype=float)
+    is_new = _is_new_session_mask(data.index)
+    cur = math.nan
+    for i, x in enumerate(vals):
+        if is_new[i]:
+            cur = x
+        elif cur != cur:
+            cur = x
+        elif x == x and x > cur:
+            cur = x
+        out[i] = cur
+    return pd.Series(out, index=data.index, dtype=float)
+
+
+def session_low(data: pd.DataFrame, source: pd.Series | None = None) -> pd.Series:
+    """Causal daily-resetting running minimum of ``source``."""
+    src = data['low'].astype(float) if source is None else source.astype(float)
+    vals = src.tolist()
+    size = len(vals)
+    out = np.full(size, np.nan, dtype=float)
+    is_new = _is_new_session_mask(data.index)
+    cur = math.nan
+    for i, x in enumerate(vals):
+        if is_new[i]:
+            cur = x
+        elif cur != cur:
+            cur = x
+        elif x == x and x < cur:
+            cur = x
+        out[i] = cur
+    return pd.Series(out, index=data.index, dtype=float)
+
+
+def session_cumsum(data: pd.DataFrame, source: pd.Series) -> pd.Series:
+    """Causal daily-resetting cumulative sum of ``source`` (NaN treated as 0.0)."""
+    src = source.astype(float).fillna(0.0)
+    dates = _et_session_dates(data.index)
+    if dates is not None:
+        return src.groupby(dates).cumsum().astype(float)
+    return src.cumsum().astype(float)
+
+
+def opening_range(data: pd.DataFrame, minutes: int = 15) -> dict[str, pd.Series]:
+    """Timeframe-agnostic US/Eastern Opening Range for ``0 <= session_minute < minutes``."""
+    m = float(_validate_positive_int(minutes, 'opening_range', 'minutes'))
+    highs = data['high'].astype(float).tolist()
+    lows = data['low'].astype(float).tolist()
+    size = len(highs)
+    is_new = _is_new_session_mask(data.index)
+    mins = _et_session_minutes(data.index)
+
+    out_hi = np.full(size, np.nan, dtype=float)
+    out_lo = np.full(size, np.nan, dtype=float)
+    out_mid = np.full(size, np.nan, dtype=float)
+    out_wid = np.full(size, np.nan, dtype=float)
+    out_rdy = np.zeros(size, dtype=float)
+
+    cur_hi = math.nan
+    cur_lo = math.nan
+    has_bar = False
+
+    for i in range(size):
+        if is_new[i]:
+            cur_hi = math.nan
+            cur_lo = math.nan
+            has_bar = False
+        sm = float(mins[i])
+        if 0.0 <= sm < m:
+            h_val = highs[i]
+            l_val = lows[i]
+            if not has_bar:
+                cur_hi = h_val
+                cur_lo = l_val
+                has_bar = True
+            else:
+                if h_val == h_val and (cur_hi != cur_hi or h_val > cur_hi):
+                    cur_hi = h_val
+                if l_val == l_val and (cur_lo != cur_lo or l_val < cur_lo):
+                    cur_lo = l_val
+        if has_bar:
+            out_hi[i] = cur_hi
+            out_lo[i] = cur_lo
+            out_mid[i] = (cur_hi + cur_lo) * 0.5
+            out_wid[i] = cur_hi - cur_lo
+            if sm >= m:
+                out_rdy[i] = 1.0
+
+    return {
+        'high': pd.Series(out_hi, index=data.index, dtype=float),
+        'low': pd.Series(out_lo, index=data.index, dtype=float),
+        'mid': pd.Series(out_mid, index=data.index, dtype=float),
+        'width': pd.Series(out_wid, index=data.index, dtype=float),
+        'ready': pd.Series(out_rdy, index=data.index, dtype=float),
+    }
+
+
+def tod_avg(data: pd.DataFrame, source: pd.Series, days: int = 14) -> pd.Series:
+    """Strictly causal time-of-day rolling mean keyed by US/Eastern session minute."""
+    n = _validate_positive_int(days, 'tod_avg', 'days')
+    vals = source.astype(float).tolist()
+    size = len(vals)
+    out = np.full(size, np.nan, dtype=float)
+    mins = _et_session_minutes(data.index)
+    buckets: dict[int, deque[float]] = {}
+
+    for i, x in enumerate(vals):
+        bucket_key = int(round(float(mins[i])))
+        buf = buckets.get(bucket_key)
+        if buf is None:
+            buf = deque(maxlen=n)
+            buckets[bucket_key] = buf
+        if len(buf) >= n:
+            out[i] = sum(buf) / len(buf)
+        if math.isfinite(x):
+            buf.append(x)
+
+    return pd.Series(out, index=data.index, dtype=float)
+
+
+# ---------------------------------------------------------------------------
 # Built-in Dispatch Table
 # ---------------------------------------------------------------------------
 
@@ -758,10 +930,9 @@ def _resolve_source(data: pd.DataFrame, args: dict[str, Any], default: str = 'cl
 def _scalar_arg(args: dict[str, Any], key: str, default: Any = None) -> Any:
     val = args.get(key, default)
     if isinstance(val, pd.Series):
-        non_na = val.dropna()
-        if non_na.empty:
-            raise DSLError(f"Scalar argument '{key}' evaluated to all-NaN series")
-        return non_na.iloc[-1].item() if hasattr(non_na.iloc[-1], 'item') else non_na.iloc[-1]
+        raise DSLError(
+            f"Scalar argument '{key}' cannot be a dynamic Series; pass a literal or ParamSpec"
+        )
     return val
 
 
@@ -867,6 +1038,26 @@ BUILTIN_INDICATORS: dict[str, BuiltinAdapter] = {
         _resolve_source(d, a),
         length=_scalar_arg(a, 'length', 20),
         offset=_scalar_arg(a, 'offset', 0),
+    ),
+    # Intraday session & time-of-day primitives
+    'session_open': lambda d, a: session_open(
+        d, source=_resolve_source(d, a, default='open') if 'source' in a else None
+    ),
+    'session_high': lambda d, a: session_high(
+        d, source=_resolve_source(d, a, default='high') if 'source' in a else None
+    ),
+    'session_low': lambda d, a: session_low(
+        d, source=_resolve_source(d, a, default='low') if 'source' in a else None
+    ),
+    'session_cumsum': lambda d, a: session_cumsum(
+        d,
+        _resolve_source(d, {'source': a['source']}),
+    ),
+    'opening_range': lambda d, a: opening_range(d, minutes=_scalar_arg(a, 'minutes', 15)),
+    'tod_avg': lambda d, a: tod_avg(
+        d,
+        _resolve_source(d, {'source': a['source']}),
+        days=_scalar_arg(a, 'days', 14),
     ),
 }
 

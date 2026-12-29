@@ -1,0 +1,233 @@
+schema_version: '2.0'
+kind: strategy
+name: qqq_5m_late_day_momentum
+description: 5m QQQ/SPY power-hour intraday momentum strategy combining Gao et al. first-30m return, prior-close intraday return, VWAP confirmation, and volatility regime gate with 15:55 ET EOD flatten.
+symbols:
+  - QQQ
+  - SPY
+timeframe: 5m
+params:
+  early_minute:
+    type: int
+    default: 25
+    min: 5
+    max: 60
+    step: 5
+    description: Session minute capturing the opening 30m return bar (25 = 09:55-10:00 ET on 5m)
+  min_ret:
+    type: float
+    default: 0.001
+    min: 0.0
+    max: 0.02
+    step: 0.0005
+    description: Minimum decimal return magnitude required for first-30m and prior-close alignment
+  min_vol_ratio:
+    type: float
+    default: 0.75
+    min: 0.25
+    max: 2.0
+    step: 0.05
+    description: Minimum short/long ATR volatility ratio required for late-day continuation
+lets:
+  first_30m_ready:
+    kind: indicator
+    name: intraday_momentum_returns
+    output: first_30m_ready
+    args:
+      early_minute:
+        kind: param
+        name: early_minute
+  first_30m_ret:
+    kind: indicator
+    name: intraday_momentum_returns
+    output: first_30m_ret
+    args:
+      early_minute:
+        kind: param
+        name: early_minute
+  ret_from_prev_close:
+    kind: indicator
+    name: intraday_momentum_returns
+    output: ret_from_prev_close
+    args:
+      early_minute:
+        kind: param
+        name: early_minute
+  session_vwap:
+    kind: indicator
+    name: vwap_stdev_bands
+    output: vwap
+    args: {}
+  vol_ratio:
+    kind: indicator
+    name: volatility_regime
+    output: vol_ratio
+    args: {}
+  neg_min_ret:
+    kind: unary
+    op: '-'
+    operand:
+      kind: param
+      name: min_ret
+  late_gate:
+    kind: binary
+    op: and
+    left:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: first_30m_ready
+      right:
+        kind: literal
+        value: 0.5
+    right:
+      kind: binary
+      op: '>='
+      left:
+        kind: ref
+        name: vol_ratio
+      right:
+        kind: param
+        name: min_vol_ratio
+long_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: binary
+      op: and
+      left:
+        kind: ref
+        name: late_gate
+      right:
+        kind: binary
+        op: '>'
+        left:
+          kind: ref
+          name: first_30m_ret
+        right:
+          kind: param
+          name: min_ret
+    right:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: ret_from_prev_close
+      right:
+        kind: param
+        name: min_ret
+  right:
+    kind: binary
+    op: '>'
+    left:
+      kind: series
+      field: close
+    right:
+      kind: ref
+      name: session_vwap
+long_exit:
+  kind: binary
+  op: '<'
+  left:
+    kind: series
+    field: close
+  right:
+    kind: ref
+    name: session_vwap
+short_entry:
+  kind: binary
+  op: and
+  left:
+    kind: binary
+    op: and
+    left:
+      kind: binary
+      op: and
+      left:
+        kind: ref
+        name: late_gate
+      right:
+        kind: binary
+        op: '<'
+        left:
+          kind: ref
+          name: first_30m_ret
+        right:
+          kind: ref
+          name: neg_min_ret
+    right:
+      kind: binary
+      op: '<'
+      left:
+        kind: ref
+        name: ret_from_prev_close
+      right:
+        kind: ref
+        name: neg_min_ret
+  right:
+    kind: binary
+    op: '<'
+    left:
+      kind: series
+      field: close
+    right:
+      kind: ref
+      name: session_vwap
+short_exit:
+  kind: binary
+  op: '>'
+  left:
+    kind: series
+    field: close
+  right:
+    kind: ref
+    name: session_vwap
+plots:
+  Session VWAP:
+    kind: ref
+    name: session_vwap
+risk:
+  stop_loss_atr_mult: 2.0
+  atr_length: 14
+  position_size_pct: 1.0
+  allow_short: true
+  reverse_on_opposite: true
+  intrabar_fill_policy: conservative
+session:
+  timezone: America/New_York
+  rth_only: true
+  rth_start: '09:30'
+  rth_end: '16:00'
+  entry_start: '15:00'
+  entry_end: '15:40'
+  flatten_eod: true
+  flatten_minutes_before_close: 10
+costs:
+  commission_per_share: 0.0
+  commission_bps: 0.0
+  slippage_bps: 1.0
+  min_commission: 0.0
+tags:
+  - intraday
+  - 5m
+  - momentum
+  - power_hour
+  - late_day
+  - vwap
+  - volatility
+  - qqq
+  - spy
+metadata:
+  archetype: late_day_momentum
+  uses_indicators:
+    - intraday_momentum_returns
+    - vwap_stdev_bands
+    - volatility_regime
+  roles_combined:
+    - trend
+    - location
+    - volatility

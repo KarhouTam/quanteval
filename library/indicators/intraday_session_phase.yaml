@@ -1,0 +1,173 @@
+schema_version: '2.0'
+kind: indicator
+name: intraday_session_phase
+description: Decomposes US RTH session_minute (0 = 09:30 ET) into five mutually exclusive numeric phase flags (1.0/0.0) for Open Drive, Mid-Morning, Lunch Chop, Afternoon, and Power Hour.
+overlay: false
+params: {}
+lets:
+  sess_min:
+    kind: series
+    field: session_minute
+outputs:
+  session_minute:
+    kind: ref
+    name: sess_min
+  is_open_drive:
+    kind: ternary
+    cond:
+      kind: binary
+      op: and
+      left:
+        kind: binary
+        op: '>='
+        left:
+          kind: ref
+          name: sess_min
+        right:
+          kind: literal
+          value: 0.0
+      right:
+        kind: binary
+        op: '<'
+        left:
+          kind: ref
+          name: sess_min
+        right:
+          kind: literal
+          value: 60.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+  is_mid_morning:
+    kind: ternary
+    cond:
+      kind: binary
+      op: and
+      left:
+        kind: binary
+        op: '>='
+        left:
+          kind: ref
+          name: sess_min
+        right:
+          kind: literal
+          value: 60.0
+      right:
+        kind: binary
+        op: '<'
+        left:
+          kind: ref
+          name: sess_min
+        right:
+          kind: literal
+          value: 120.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+  is_lunch_chop:
+    kind: ternary
+    cond:
+      kind: binary
+      op: and
+      left:
+        kind: binary
+        op: '>='
+        left:
+          kind: ref
+          name: sess_min
+        right:
+          kind: literal
+          value: 120.0
+      right:
+        kind: binary
+        op: '<'
+        left:
+          kind: ref
+          name: sess_min
+        right:
+          kind: literal
+          value: 240.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+  is_afternoon:
+    kind: ternary
+    cond:
+      kind: binary
+      op: and
+      left:
+        kind: binary
+        op: '>='
+        left:
+          kind: ref
+          name: sess_min
+        right:
+          kind: literal
+          value: 240.0
+      right:
+        kind: binary
+        op: '<'
+        left:
+          kind: ref
+          name: sess_min
+        right:
+          kind: literal
+          value: 330.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+  is_power_hour:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '>='
+      left:
+        kind: ref
+        name: sess_min
+      right:
+        kind: literal
+        value: 330.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+tags:
+  - session
+  - clock
+  - rth
+  - intraday
+  - time_filter
+  - us_equities
+metadata:
+  role: session
+  timeframes:
+    - 1m
+    - 5m
+  outputs:
+    session_minute: Minutes elapsed since 09:30 America/New_York RTH open
+    is_open_drive: 1.0 during 09:30-10:30 ET (0 <= session_minute < 60), else 0.0
+    is_mid_morning: 1.0 during 10:30-11:30 ET (60 <= session_minute < 120), else 0.0
+    is_lunch_chop: 1.0 during 11:30-13:30 ET (120 <= session_minute < 240), else 0.0
+    is_afternoon: 1.0 during 13:30-15:00 ET (240 <= session_minute < 330), else 0.0
+    is_power_hour: 1.0 from 15:00 ET onward (session_minute >= 330), else 0.0
+  pair_with:
+    - location
+    - trend
+    - volatility
+    - participation
+    - oscillator
+  notes: US RTH clock decomposition in America/New_York time. Use is_lunch_chop < 0.5 to suppress midday range chop or isolate Open Drive and Power Hour.

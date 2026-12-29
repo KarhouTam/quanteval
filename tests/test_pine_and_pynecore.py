@@ -6,6 +6,7 @@ import copy
 import csv
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -16,14 +17,24 @@ from quanteval.dsl import (
     ParamSpec,
     StrategySpec,
     close,
+    high,
     hlc3,
+    iff,
     indicator_call,
+    is_first_bar,
+    lit,
+    low,
     mtf,
+    open_,
     param,
     ref,
+    sqrt,
     ta,
+    volume,
 )
+from quanteval.engine import FastBacktestEngine
 from quanteval.exceptions import CompilationError
+from quanteval.indicators import DSLEvaluator
 from quanteval.pine import (
     PineV6Compiler,
     PineV6Validator,
@@ -484,3 +495,263 @@ def test_parity_checker_compare_pynecore_and_tradingview_csv(qqq_1d_bars, tmp_pa
     bad_report = checker.verify_against_tradingview_csv(pyne_res, bad_csv, price_tol_bps=10.0)
     assert not bad_report.passed
     assert any(d.field == 'exit_price' for d in bad_report.diffs)
+
+
+def test_intraday_session_and_tod_primitives_pine_and_pynecore_parity(qqq_5m_bars):
+    spec = StrategySpec(
+        name='qqq_5m_session_tod_parity',
+        timeframe=Timeframe.M5,
+        params={
+            'or_min': ParamSpec(type='int', default=15, min=5, max=60),
+            'tod_days': ParamSpec(type='int', default=5, min=2, max=20),
+        },
+        lets={
+            'so': ta.session_open(open_).build(),
+            'sh': ta.session_high(high).build(),
+            'sl': ta.session_low(low).build(),
+            'cum_v': ta.session_cumsum(volume).build(),
+            'tod_v': ta.tod_avg(volume, param('tod_days')).build(),
+            'or_hi': ta.opening_range(param('or_min'), output='high').build(),
+            'or_lo': ta.opening_range(param('or_min'), output='low').build(),
+            'or_mid': ta.opening_range(param('or_min'), output='mid').build(),
+            'or_wid': ta.opening_range(param('or_min'), output='width').build(),
+            'or_rdy': ta.opening_range(param('or_min'), output='ready').build(),
+            'day_rng': (ref('sh') - ref('sl')).build(),
+            'sqrt_rng': sqrt(iff(ref('day_rng') > 0.0, ref('day_rng'), 0.0)).build(),
+        },
+        long_entry=(
+            (~is_first_bar)
+            & (ref('or_rdy') > 0.5)
+            & (close > ref('or_mid'))
+            & (ref('or_hi') > ref('or_lo'))
+            & (ref('or_wid') > 0.0)
+            & (ref('cum_v') > 0.0)
+            & (volume > ref('tod_v') * 0.5)
+            & (ref('sqrt_rng') > 0.0)
+            & (close > ref('so'))
+        ).build(),
+        long_exit=(close < ref('or_mid')).build(),
+        short_entry=(
+            (~is_first_bar)
+            & (ref('or_rdy') > 0.5)
+            & (close < ref('or_mid'))
+            & (volume > ref('tod_v') * 0.5)
+            & (close < ref('so'))
+        ).build(),
+        short_exit=(close > ref('or_mid')).build(),
+        plots={
+            'so': ref('so').build(),
+            'sh': ref('sh').build(),
+            'sl': ref('sl').build(),
+            'cum_v': ref('cum_v').build(),
+            'tod_v': ref('tod_v').build(),
+            'or_hi': ref('or_hi').build(),
+            'or_lo': ref('or_lo').build(),
+            'or_mid': ref('or_mid').build(),
+            'or_wid': ref('or_wid').build(),
+            'or_rdy': ref('or_rdy').build(),
+            'sqrt_rng': ref('sqrt_rng').build(),
+            'first_bar': iff(is_first_bar, 1.0, 0.0).build(),
+        },
+        risk=RiskConfig(stop_loss_pct=0.01, take_profit_pct=0.02, allow_short=True),
+        session=SessionConfig(
+            rth_only=True,
+            entry_start='09:35',
+            entry_end='15:30',
+            flatten_eod=True,
+            flatten_minutes_before_close=10,
+        ),
+        costs=CostConfig.retail_zero_commission(slippage_bps=0.0),
+    )
+
+    pine_code = PineV6Compiler().compile_strategy(spec, mode='strategy')
+    validation = PineV6Validator.validate(pine_code)
+    assert validation.valid, validation.errors
+    assert 'math.sqrt(' in pine_code
+    assert 'timeframe.change("D")' in pine_code
+    assert 'map.new<int, array<float>>()' in pine_code
+
+    ev = DSLEvaluator().evaluate_strategy(spec, qqq_5m_bars)
+    pyne_res = PyneCoreBackend().run(spec, qqq_5m_bars, symbol='QQQ', timeframe=Timeframe.M5)
+    for key, expected in ev.plots.items():
+        actual = pyne_res.indicator_values[key]
+        np.testing.assert_allclose(actual.to_numpy(), expected.to_numpy(), rtol=1e-10, atol=1e-10)
+
+    fast_res = FastBacktestEngine().run(spec, qqq_5m_bars, symbol='QQQ', timeframe=Timeframe.M5)
+    assert len(fast_res.trades) > 0
+
+    parity = TradingViewParityChecker().compare_results(pyne_res, fast_res)
+    assert parity.passed, parity.diffs
+    assert parity.trade_count_match
+    assert parity.matched_trades == len(fast_res.trades)
+
+
+def test_composed_mtf_and_stateful_library_indicator_parity(qqq_5m_bars):
+    pd_levels = IndicatorSpec(
+        name='pd_levels_inline',
+        params={'pad': ParamSpec(type='float', default=0.0, min=0.0, max=5.0)},
+        lets={
+            'hi_d': mtf(Timeframe.D1, high).build(),
+            'lo_d': mtf(Timeframe.D1, low).build(),
+        },
+        outputs={
+            'pdh': (ref('hi_d') + param('pad')).build(),
+            'pdl': (ref('lo_d') - param('pad')).build(),
+        },
+    )
+
+    vwap_bands = IndicatorSpec(
+        name='vwap_bands_inline',
+        lets={
+            'so': ta.session_open(open_).build(),
+            'dx': (hlc3 - ref('so')).build(),
+            'cv': ta.session_cumsum(volume).build(),
+            'cdx': ta.session_cumsum(ref('dx') * volume).build(),
+            'cdx2': ta.session_cumsum(ref('dx') * ref('dx') * volume).build(),
+            'mean_dx': iff(ref('cv') > 0.0, ref('cdx') / ref('cv'), 0.0).build(),
+            'vw': (ref('so') + ref('mean_dx')).build(),
+            'var': iff(
+                ref('cv') > 0.0,
+                ref('cdx2') / ref('cv') - ref('mean_dx') * ref('mean_dx'),
+                0.0,
+            ).build(),
+            'sd': sqrt(iff(ref('var') > 0.0, ref('var'), 0.0)).build(),
+        },
+        outputs={
+            'vwap': ref('vw').build(),
+            'zscore': iff(ref('sd') > 0.0, (close - ref('vw')) / ref('sd'), lit(0.0)).build(),
+        },
+    )
+
+    spec = StrategySpec(
+        name='qqq_5m_composed_inline_parity',
+        timeframe=Timeframe.M5,
+        indicators={'pd_levels_inline': pd_levels, 'vwap_bands_inline': vwap_bands},
+        lets={
+            'pdh': indicator_call('pd_levels_inline', output='pdh', pad=0.0).build(),
+            'pdl': indicator_call('pd_levels_inline', output='pdl', pad=0.0).build(),
+            'vw': indicator_call('vwap_bands_inline', output='vwap').build(),
+            'vz': indicator_call('vwap_bands_inline', output='zscore').build(),
+        },
+        long_entry=((close > ref('vw')) & (ref('vz') > 0.5) & (close > ref('pdl'))).build(),
+        long_exit=(close < ref('vw')).build(),
+        short_entry=((close < ref('vw')) & (ref('vz') < -0.5) & (close < ref('pdh'))).build(),
+        short_exit=(close > ref('vw')).build(),
+        plots={
+            'pdh': ref('pdh').build(),
+            'pdl': ref('pdl').build(),
+            'vw': ref('vw').build(),
+            'vz': ref('vz').build(),
+        },
+        risk=RiskConfig(stop_loss_pct=0.01, take_profit_pct=0.02, allow_short=True),
+        session=SessionConfig(
+            rth_only=True,
+            entry_start='09:35',
+            entry_end='15:30',
+            flatten_eod=True,
+            flatten_minutes_before_close=10,
+        ),
+        costs=CostConfig.retail_zero_commission(slippage_bps=0.0),
+    )
+
+    pine_code = PineV6Compiler().compile_strategy(spec, mode='strategy')
+    validation = PineV6Validator.validate(pine_code)
+    assert validation.valid, validation.errors
+    assert '_ind_pd_levels_inline(' not in pine_code
+    assert '_ind_vwap_bands_inline(' not in pine_code
+    sec_lines = [line for line in pine_code.splitlines() if 'request.security(' in line]
+    assert len(sec_lines) == 2
+    assert all(not line.startswith(' ') for line in sec_lines)
+    so_decls = [line for line in pine_code.splitlines() if line.startswith('var float _so_')]
+    assert len(so_decls) == 1
+
+    ev = DSLEvaluator().evaluate_strategy(spec, qqq_5m_bars)
+    pyne_res = PyneCoreBackend().run(spec, qqq_5m_bars, symbol='QQQ', timeframe=Timeframe.M5)
+    for key, expected in ev.plots.items():
+        actual = pyne_res.indicator_values[key]
+        np.testing.assert_allclose(actual.to_numpy(), expected.to_numpy(), rtol=1e-10, atol=1e-10)
+
+    fast_res = FastBacktestEngine().run(spec, qqq_5m_bars, symbol='QQQ', timeframe=Timeframe.M5)
+    assert len(fast_res.trades) > 0
+
+    parity = TradingViewParityChecker().compare_results(pyne_res, fast_res)
+    assert parity.passed, parity.diffs
+    assert parity.trade_count_match
+    assert parity.matched_trades == len(fast_res.trades)
+
+
+def test_parity_end_of_data_zero_bar_mtf_is_last_bar_and_entry_bar_stop(qqq_5m_bars):
+    from quanteval.dsl import bar_index, iff, is_last_bar
+    from quanteval.engine import FastBacktestEngine
+    from quanteval.indicators import DSLEvaluator
+
+    slice_df = qqq_5m_bars.iloc[: 5 * 78].copy()
+
+    eod_spec = StrategySpec(
+        name='eod_open_parity',
+        timeframe=Timeframe.M5,
+        long_entry=(bar_index > 10).build(),
+    )
+    fast_eod = FastBacktestEngine().run(eod_spec, slice_df, symbol='QQQ', timeframe=Timeframe.M5)
+    pyne_eod = PyneCoreBackend().run(eod_spec, slice_df, symbol='QQQ', timeframe=Timeframe.M5)
+    assert len(fast_eod.trades) == 1 and len(pyne_eod.trades) == 0
+    eod_parity = TradingViewParityChecker().compare_results(pyne_eod, fast_eod)
+    assert eod_parity.passed, eod_parity.diffs
+
+    mtf_last_spec = StrategySpec(
+        name='mtf_and_last_bar_exact',
+        timeframe=Timeframe.M5,
+        lets={
+            'h1_close': mtf(Timeframe.H1, close).build(),
+            'last_flag': iff(is_last_bar, 1.0, 0.0).build(),
+        },
+        long_entry=(close < 0.0).build(),
+        plots={'h1_close': ref('h1_close').build(), 'last_flag': ref('last_flag').build()},
+    )
+    ev = DSLEvaluator().evaluate_strategy(mtf_last_spec, slice_df)
+    pyne_mtf = PyneCoreBackend().run(mtf_last_spec, slice_df, symbol='QQQ', timeframe=Timeframe.M5)
+    assert pyne_mtf.summary.sortino_ratio == 0.0
+    np.testing.assert_allclose(
+        pyne_mtf.indicator_values['h1_close'].to_numpy(),
+        ev.plots['h1_close'].to_numpy(),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+    np.testing.assert_allclose(
+        pyne_mtf.indicator_values['last_flag'].to_numpy(),
+        ev.plots['last_flag'].to_numpy(),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+    bad_arg_spec = StrategySpec(
+        name='bad_ind_arg',
+        timeframe=Timeframe.M5,
+        long_entry=(indicator_call('ema_trend_ribbon', output='spread', source=close) > 0).build(),
+    )
+    with pytest.raises(CompilationError, match='Unknown argument'):
+        PineV6Compiler().compile_strategy(bad_arg_spec)
+    with pytest.raises(CompilationError, match='Unknown argument'):
+        PyneCoreCompiler().compile_strategy(bad_arg_spec)
+
+    spike_df = slice_df.iloc[:20].copy()
+    spike_df.iloc[14] = [500.0, 500.5, 499.5, 500.0, 100_000.0]
+    spike_df.iloc[15] = [500.0, 500.5, 460.0, 495.0, 100_000.0]
+    spike_spec = StrategySpec(
+        name='entry_bar_stop_parity',
+        timeframe=Timeframe.M5,
+        long_entry=(bar_index == 14).build(),
+        risk=RiskConfig(stop_loss_atr_mult=1.5, atr_length=5, allow_short=False),
+        costs=CostConfig.retail_zero_commission(slippage_bps=0.0),
+    )
+    fast_spike = FastBacktestEngine().run(
+        spike_spec, spike_df, symbol='QQQ', timeframe=Timeframe.M5
+    )
+    pyne_spike = PyneCoreBackend().run(spike_spec, spike_df, symbol='QQQ', timeframe=Timeframe.M5)
+    assert len(fast_spike.trades) == 1 and len(pyne_spike.trades) == 1
+    assert fast_spike.trades[0].exit_time == spike_df.index[15]
+    assert pyne_spike.trades[0].exit_time == spike_df.index[15]
+    spike_parity = TradingViewParityChecker().compare_results(
+        pyne_spike, fast_spike, timing_tol_bars=0
+    )
+    assert spike_parity.passed, spike_parity.diffs

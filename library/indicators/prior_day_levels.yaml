@@ -1,0 +1,231 @@
+schema_version: '2.0'
+kind: indicator
+name: prior_day_levels
+description: Strictly causal prior-day High, Low, Close, midpoint, floor pivot, range,
+  and ATR-normalized distances from completed daily bars.
+overlay: true
+params:
+  atr_len:
+    type: int
+    default: 14
+    min: 5.0
+    max: 50.0
+    step: 1.0
+    description: Intraday Wilder ATR lookback for distance normalization
+lets:
+  pdh_val:
+    kind: mtf
+    timeframe: 1d
+    expr:
+      kind: series
+      field: high
+  pdl_val:
+    kind: mtf
+    timeframe: 1d
+    expr:
+      kind: series
+      field: low
+  pdc_val:
+    kind: mtf
+    timeframe: 1d
+    expr:
+      kind: series
+      field: close
+  atr_val:
+    kind: indicator
+    name: atr
+    args:
+      length:
+        kind: param
+        name: atr_len
+  safe_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: atr_val
+outputs:
+  pdh:
+    kind: ref
+    name: pdh_val
+  pdl:
+    kind: ref
+    name: pdl_val
+  pdc:
+    kind: ref
+    name: pdc_val
+  mid:
+    kind: binary
+    op: '*'
+    left:
+      kind: binary
+      op: +
+      left:
+        kind: ref
+        name: pdh_val
+      right:
+        kind: ref
+        name: pdl_val
+    right:
+      kind: literal
+      value: 0.5
+  pivot:
+    kind: binary
+    op: /
+    left:
+      kind: binary
+      op: +
+      left:
+        kind: binary
+        op: +
+        left:
+          kind: ref
+          name: pdh_val
+        right:
+          kind: ref
+          name: pdl_val
+      right:
+        kind: ref
+        name: pdc_val
+    right:
+      kind: literal
+      value: 3.0
+  pd_range:
+    kind: binary
+    op: '-'
+    left:
+      kind: ref
+      name: pdh_val
+    right:
+      kind: ref
+      name: pdl_val
+  dist_pdh_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: /
+      left:
+        kind: binary
+        op: '-'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: pdh_val
+      right:
+        kind: ref
+        name: safe_atr
+  dist_pdl_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: /
+      left:
+        kind: binary
+        op: '-'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: pdl_val
+      right:
+        kind: ref
+        name: safe_atr
+  dist_pdc_atr:
+    kind: ternary
+    cond:
+      kind: binary
+      op: <=
+      left:
+        kind: ref
+        name: atr_val
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: /
+      left:
+        kind: binary
+        op: '-'
+        left:
+          kind: series
+          field: close
+        right:
+          kind: ref
+          name: pdc_val
+      right:
+        kind: ref
+        name: safe_atr
+tags:
+- location
+- prior_day
+- levels
+- pivot
+- mtf
+- intraday
+- us_equities
+metadata:
+  role: location
+  timeframes:
+  - 1m
+  - 5m
+  - 1h
+  - 4h
+  outputs:
+    pdh: Strictly causal prior-day high
+    pdl: Strictly causal prior-day low
+    pdc: Strictly causal prior-day close
+    mid: Prior-day range midpoint (pdh + pdl) / 2
+    pivot: Classic prior-day floor pivot (pdh + pdl + pdc) / 3
+    pd_range: Prior-day high minus low range
+    dist_pdh_atr: Signed distance (close - pdh) normalized by intraday ATR
+    dist_pdl_atr: Signed distance (close - pdl) normalized by intraday ATR
+    dist_pdc_atr: Signed distance (close - pdc) normalized by intraday ATR
+  pair_with:
+  - trend
+  - participation
+  - oscillator
+  - session
+  notes: Projected strictly causally from completed 1d bars; requires an intraday
+    base timeframe strictly finer than 1d.

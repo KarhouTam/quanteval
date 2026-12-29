@@ -1,0 +1,329 @@
+schema_version: '2.0'
+kind: indicator
+name: volatility_regime
+description: Endogenous OHLCV volatility regime filter combining ATR%, short/long ATR expansion ratio, intraday ATR% percentile rank, Bollinger width/%B, and BB-inside-Keltner squeeze.
+overlay: false
+params:
+  atr_len:
+    type: int
+    default: 14
+    min: 5
+    max: 50
+    step: 1
+    description: Primary Wilder ATR lookback length
+  short_atr_len:
+    type: int
+    default: 5
+    min: 2
+    max: 20
+    step: 1
+    description: Short-horizon ATR lookback for volatility expansion ratio
+  long_atr_len:
+    type: int
+    default: 20
+    min: 10
+    max: 100
+    step: 5
+    description: Long-horizon ATR lookback for volatility expansion ratio
+  rank_len:
+    type: int
+    default: 78
+    min: 20
+    max: 390
+    step: 13
+    description: Rolling percentile rank window for ATR% (78 bars = 1 RTH session on 5m)
+  bb_len:
+    type: int
+    default: 20
+    min: 10
+    max: 50
+    step: 2
+    description: Bollinger Bands and Keltner Channel lookback length
+  bb_mult:
+    type: float
+    default: 2.0
+    min: 1.0
+    max: 3.5
+    step: 0.25
+    description: Bollinger Bands population standard deviation multiplier
+  kc_mult:
+    type: float
+    default: 1.5
+    min: 0.5
+    max: 3.0
+    step: 0.25
+    description: Keltner Channel ATR multiplier for squeeze detection
+lets:
+  atr_val:
+    kind: indicator
+    name: atr
+    args:
+      length:
+        kind: param
+        name: atr_len
+  atr_short:
+    kind: indicator
+    name: atr
+    args:
+      length:
+        kind: param
+        name: short_atr_len
+  atr_long:
+    kind: indicator
+    name: atr
+    args:
+      length:
+        kind: param
+        name: long_atr_len
+  safe_close:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: series
+        field: close
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: series
+      field: close
+  atr_pct_val:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: series
+        field: close
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: '/'
+      left:
+        kind: ref
+        name: atr_val
+      right:
+        kind: ref
+        name: safe_close
+  safe_atr_long:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: atr_long
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: ref
+      name: atr_long
+  vol_ratio_val:
+    kind: ternary
+    cond:
+      kind: binary
+      op: '<='
+      left:
+        kind: ref
+        name: atr_long
+      right:
+        kind: literal
+        value: 0.0
+    if_true:
+      kind: literal
+      value: 0.0
+    if_false:
+      kind: binary
+      op: '/'
+      left:
+        kind: ref
+        name: atr_short
+      right:
+        kind: ref
+        name: safe_atr_long
+  bb_upper:
+    kind: indicator
+    name: bbands
+    output: upper
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: bb_len
+      mult:
+        kind: param
+        name: bb_mult
+  bb_lower:
+    kind: indicator
+    name: bbands
+    output: lower
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: bb_len
+      mult:
+        kind: param
+        name: bb_mult
+  bb_width_val:
+    kind: indicator
+    name: bbands
+    output: width
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: bb_len
+      mult:
+        kind: param
+        name: bb_mult
+  bb_pct_b_val:
+    kind: indicator
+    name: bbands
+    output: pct_b
+    args:
+      source:
+        kind: series
+        field: close
+      length:
+        kind: param
+        name: bb_len
+      mult:
+        kind: param
+        name: bb_mult
+  kc_upper:
+    kind: indicator
+    name: keltner
+    output: upper
+    args:
+      length:
+        kind: param
+        name: bb_len
+      mult:
+        kind: param
+        name: kc_mult
+      atr_length:
+        kind: param
+        name: atr_len
+  kc_lower:
+    kind: indicator
+    name: keltner
+    output: lower
+    args:
+      length:
+        kind: param
+        name: bb_len
+      mult:
+        kind: param
+        name: kc_mult
+      atr_length:
+        kind: param
+        name: atr_len
+  is_squeeze:
+    kind: binary
+    op: and
+    left:
+      kind: binary
+      op: '<'
+      left:
+        kind: ref
+        name: bb_upper
+      right:
+        kind: ref
+        name: kc_upper
+    right:
+      kind: binary
+      op: '>'
+      left:
+        kind: ref
+        name: bb_lower
+      right:
+        kind: ref
+        name: kc_lower
+outputs:
+  atr:
+    kind: ref
+    name: atr_val
+  atr_pct:
+    kind: ref
+    name: atr_pct_val
+  vol_ratio:
+    kind: ref
+    name: vol_ratio_val
+  atr_pct_rank:
+    kind: indicator
+    name: percentile_rank
+    args:
+      source:
+        kind: ref
+        name: atr_pct_val
+      length:
+        kind: param
+        name: rank_len
+  bb_width:
+    kind: ref
+    name: bb_width_val
+  bb_pct_b:
+    kind: ref
+    name: bb_pct_b_val
+  squeeze_on:
+    kind: ternary
+    cond:
+      kind: ref
+      name: is_squeeze
+    if_true:
+      kind: literal
+      value: 1.0
+    if_false:
+      kind: literal
+      value: 0.0
+tags:
+  - volatility
+  - regime
+  - atr
+  - bollinger
+  - keltner
+  - squeeze
+  - intraday
+  - us_equities
+metadata:
+  role: volatility
+  timeframes:
+    - 1m
+    - 5m
+    - 1h
+    - 4h
+    - 1d
+  outputs:
+    atr: Wilder ATR(atr_len) in price units
+    atr_pct: Price-normalized ATR (atr / close)
+    vol_ratio: Short-to-long ATR expansion ratio (atr(short_atr_len) / atr(long_atr_len))
+    atr_pct_rank: Rolling percentile rank [0, 100] of atr_pct over rank_len bars
+    bb_width: Bollinger Band relative width ((upper - lower) / basis)
+    bb_pct_b: Bollinger %B position ((close - lower) / (upper - lower))
+    squeeze_on: 1.0 when Bollinger Bands sit strictly inside Keltner Channels, else 0.0
+  pair_with:
+    - location
+    - trend
+    - participation
+  notes: Endogenous single-symbol OHLCV volatility regime filter substituting for external VIX1D/VXN. Gate breakouts with vol_ratio >= 1.0 and use squeeze_on to detect volatility compression.
