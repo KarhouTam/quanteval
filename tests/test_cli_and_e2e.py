@@ -847,3 +847,39 @@ def test_cli_lazy_imports_avoid_heavy_optional_modules():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_cli_data_pull_syncs_cached_datasets(tmp_path, qqq_5m_bars, monkeypatch):
+    import pandas as pd
+
+    cache_dir = tmp_path / 'pull_cache'
+    days = qqq_5m_bars.index.normalize().unique()
+    initial = qqq_5m_bars[qqq_5m_bars.index.normalize() <= days[2]]
+    extended = qqq_5m_bars[qqq_5m_bars.index.normalize() <= days[4]]
+
+    cat = DataCatalog(cache_dir)
+    cat.store.write(
+        'alpaca',
+        'QQQ',
+        Timeframe.M5,
+        initial,
+        provenance={'feed': 'sip', 'adjustment': 'split', 'rth_only': True},
+    )
+
+    from quanteval.data import AlpacaProvider
+
+    def fake_fetch(self, symbol, timeframe, start=None, end=None):
+        return extended[extended.index >= pd.Timestamp(start)].copy()
+
+    monkeypatch.setattr(AlpacaProvider, 'fetch', fake_fetch)
+
+    res = runner.invoke(
+        app,
+        ['data', 'pull', '--provider', 'alpaca', '--cache-dir', str(cache_dir), '--json'],
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.stdout)
+    assert payload['count'] == 1
+    assert payload['updated'] == 1
+    assert payload['results'][0]['added_rows'] == 2 * 78
+    assert payload['results'][0]['status'] == 'updated'

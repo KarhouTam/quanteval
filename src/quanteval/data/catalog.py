@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from quanteval.contracts import MarketDataProvider
@@ -295,3 +296,184 @@ class DataCatalog:
             and (sym_filter is None or entry['symbol'] == sym_filter)
             and (tf_filter is None or entry['timeframe'] == tf_filter)
         ]
+
+    def sync(
+        self,
+        *,
+        provider: str | None = None,
+        symbol: str | None = None,
+        timeframe: Timeframe | str | None = None,
+        end: str | pd.Timestamp | None = None,
+        overlap_days: int = 1,
+        split_rel_tol: float = 0.05,
+        full_refresh_on_split: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Incrementally pull new bars into existing cached Parquet datasets.
+
+        For each matching cached dataset, fetches from the start of the last cached
+        trading day (preserving stored provenance and all older history), checks
+        overlapping timestamps for split/adjustment discontinuities, and upserts
+        atomically into the Parquet cache.
+        """
+        if provider is not None:
+            self.get_provider(provider)
+
+        entries = self.inspect_cache(provider=provider, symbol=symbol, timeframe=timeframe)
+        if provider is None:
+            entries = [e for e in entries if e['provider'] in self.providers]
+
+        end_ts = _parse_bound(end, is_end=True)
+        results: list[dict[str, Any]] = []
+
+        for entry in entries:
+            prov_name = str(entry['provider'])
+            sym = str(entry['symbol'])
+            tf = Timeframe.parse(entry['timeframe'])
+
+            existing = self.store.read(prov_name, sym, tf)
+            if existing.empty:
+                continue
+            cached_prov = self.store.read_provenance(prov_name, sym, tf)
+            rth_only = bool(cached_prov.get('rth_only', True))
+
+            prov = self.get_provider(prov_name)
+            if isinstance(prov, AlpacaProvider):
+                feed = str(cached_prov.get('feed', prov.feed))
+                adjustment = str(cached_prov.get('adjustment', prov.adjustment))
+                if prov.feed != feed or prov.adjustment != adjustment or prov.rth_only != rth_only:
+                    prov = AlpacaProvider(
+                        api_key=prov.api_key,
+                        api_secret=prov.api_secret,
+                        feed=feed,
+                        adjustment=adjustment,
+                        rth_only=rth_only,
+                        base_url=prov.base_url,
+                        timeout=prov.timeout,
+                        limit=prov.limit,
+                    )
+            req_prov = _provider_provenance(prov, rth_only=rth_only)
+
+            before_rows = len(existing)
+            old_end = existing.index[-1]
+            if end_ts is not None and end_ts <= old_end:
+                results.append(
+                    {
+                        'provider': prov_name,
+                        'symbol': sym,
+                        'timeframe': tf.value,
+                        'status': 'up_to_date',
+                        'rows_before': before_rows,
+                        'rows_after': before_rows,
+                        'added_rows': 0,
+                        'old_end': old_end.isoformat(),
+                        'new_end': old_end.isoformat(),
+                        'provenance': req_prov,
+                    }
+                )
+                continue
+
+            overlap_start = old_end.normalize() - pd.Timedelta(days=max(overlap_days - 1, 0))
+            try:
+                fetched = prov.fetch(sym, tf, start=overlap_start, end=end)
+            except DataError as exc:
+                msg = str(exc).lower()
+                if 'no bars' in msg or 'no rth bars' in msg:
+                    results.append(
+                        {
+                            'provider': prov_name,
+                            'symbol': sym,
+                            'timeframe': tf.value,
+                            'status': 'up_to_date',
+                            'rows_before': before_rows,
+                            'rows_after': before_rows,
+                            'added_rows': 0,
+                            'old_end': old_end.isoformat(),
+                            'new_end': old_end.isoformat(),
+                            'provenance': req_prov,
+                        }
+                    )
+                    continue
+                raise
+
+            if rth_only and tf.is_intraday:
+                fetched = filter_rth(fetched)
+            if fetched.empty:
+                results.append(
+                    {
+                        'provider': prov_name,
+                        'symbol': sym,
+                        'timeframe': tf.value,
+                        'status': 'up_to_date',
+                        'rows_before': before_rows,
+                        'rows_after': before_rows,
+                        'added_rows': 0,
+                        'old_end': old_end.isoformat(),
+                        'new_end': old_end.isoformat(),
+                        'provenance': req_prov,
+                    }
+                )
+                continue
+
+            common = existing.index.intersection(fetched.index)
+            split_detected = False
+            max_rel_diff = 0.0
+            if len(common) > 0:
+                old_close = existing.loc[common, 'close']
+                new_close = fetched.loc[common, 'close']
+                rel = (new_close - old_close).abs() / old_close.replace(0.0, np.nan)
+                rel_max = float(rel.max()) if not rel.empty else 0.0
+                if np.isfinite(rel_max) and rel_max > split_rel_tol:
+                    split_detected = True
+                    max_rel_diff = rel_max
+
+            if split_detected:
+                if not full_refresh_on_split:
+                    raise DataError(
+                        f'Split or adjustment discontinuity detected for '
+                        f'{prov_name}/{sym}/{tf.value} '
+                        f'(overlap close diff {max_rel_diff * 100:.2f}% > '
+                        f'{split_rel_tol * 100:.2f}%). '
+                        'Re-run with full_refresh_on_split=True (--full-refresh-on-split) '
+                        'or data fetch --refresh.'
+                    )
+                full_df = prov.fetch(sym, tf, start=existing.index[0].normalize(), end=end)
+                if rth_only and tf.is_intraday:
+                    full_df = filter_rth(full_df)
+                self.store.write(prov_name, sym, tf, full_df, provenance=req_prov)
+                new_end = full_df.index[-1]
+                results.append(
+                    {
+                        'provider': prov_name,
+                        'symbol': sym,
+                        'timeframe': tf.value,
+                        'status': 'rebuilt_split',
+                        'rows_before': before_rows,
+                        'rows_after': len(full_df),
+                        'added_rows': len(full_df) - before_rows,
+                        'old_end': old_end.isoformat(),
+                        'new_end': new_end.isoformat(),
+                        'provenance': req_prov,
+                    }
+                )
+                continue
+
+            stored = self.store.upsert(prov_name, sym, tf, fetched, provenance=req_prov)
+            added_rows = len(stored) - before_rows
+            new_end = stored.index[-1]
+            changed = added_rows > 0 or new_end > old_end or not stored.equals(existing)
+            results.append(
+                {
+                    'provider': prov_name,
+                    'symbol': sym,
+                    'timeframe': tf.value,
+                    'status': 'updated' if changed else 'up_to_date',
+                    'rows_before': before_rows,
+                    'rows_after': len(stored),
+                    'added_rows': added_rows,
+                    'old_end': old_end.isoformat(),
+                    'new_end': new_end.isoformat(),
+                    'provenance': req_prov,
+                }
+            )
+
+        return results

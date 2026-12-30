@@ -654,3 +654,63 @@ def test_us_equity_early_close_calendar_filter_rth_and_alpaca_calendar():
     with patch('urllib.request.urlopen', side_effect=fake_cal_urlopen):
         fetched_early = prov.fetch_early_closes('2026-11-25', '2026-12-01')
     assert fetched_early == {date(2026, 11, 27): '13:00'}
+
+
+def test_data_catalog_sync_incremental_idempotent_and_split_guard(tmp_path, qqq_5m_bars):
+    day_splits = qqq_5m_bars.index.normalize().unique()
+    initial = qqq_5m_bars[qqq_5m_bars.index.normalize() <= day_splits[4]]
+    full_range = qqq_5m_bars[qqq_5m_bars.index.normalize() <= day_splits[7]]
+
+    class _SyncStub:
+        name = 'stub'
+        feed = 'sip'
+        adjustment = 'split'
+
+        def __init__(self, frame: pd.DataFrame) -> None:
+            self.frame = frame
+            self.starts: list[pd.Timestamp | None] = []
+
+        def fetch(self, symbol, timeframe, start=None, end=None):
+            start_ts = pd.Timestamp(start) if start is not None else None
+            self.starts.append(start_ts)
+            df = self.frame
+            if start_ts is not None:
+                df = df[df.index >= start_ts]
+            if end is not None:
+                df = df[df.index <= pd.Timestamp(end)]
+            return df.copy()
+
+    stub = _SyncStub(full_range)
+    catalog = DataCatalog(
+        tmp_path / 'sync_cache', providers={'stub': stub}, default_provider='stub'
+    )
+    catalog.store.write(
+        'stub',
+        'QQQ',
+        Timeframe.M5,
+        initial,
+        provenance={'feed': 'sip', 'adjustment': 'split', 'rth_only': True},
+    )
+
+    res1 = catalog.sync(provider='stub')
+    assert len(res1) == 1
+    assert res1[0]['status'] == 'updated'
+    assert res1[0]['added_rows'] == 3 * 78
+    assert res1[0]['rows_after'] == 8 * 78
+    assert stub.starts[0] == day_splits[4]
+
+    res2 = catalog.sync(provider='stub')
+    assert res2[0]['status'] == 'up_to_date'
+    assert res2[0]['added_rows'] == 0
+
+    split_frame = full_range.copy()
+    for col in ('open', 'high', 'low', 'close'):
+        split_frame[col] = split_frame[col] * 0.5
+    stub.frame = split_frame
+    with pytest.raises(DataError, match='Split or adjustment discontinuity'):
+        catalog.sync(provider='stub')
+
+    res_rebuilt = catalog.sync(provider='stub', full_refresh_on_split=True)
+    assert res_rebuilt[0]['status'] == 'rebuilt_split'
+    rebuilt_df = catalog.store.read('stub', 'QQQ', Timeframe.M5)
+    assert rebuilt_df['close'].iloc[0] == pytest.approx(split_frame['close'].iloc[0])

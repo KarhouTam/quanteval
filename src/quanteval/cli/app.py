@@ -409,6 +409,69 @@ def data_inspect(
         _fail(str(exc), json_output=json_output)
 
 
+@data_app.command('pull')
+def data_pull(
+    provider: str | None = typer.Option(
+        None, '--provider', help='Filter by cached provider (e.g. alpaca, yfinance).'
+    ),
+    symbol: str | None = typer.Option(None, '--symbol', '-s', help='Filter by symbol.'),
+    tf: str | None = typer.Option(None, '--tf', '--timeframe', help='Filter by timeframe.'),
+    end: str | None = typer.Option(None, '--end', help='Optional inclusive end date/timestamp.'),
+    cache_dir: Path = typer.Option(Path('./data_cache'), '--cache-dir', help='Parquet cache dir.'),
+    full_refresh_on_split: bool = typer.Option(
+        False,
+        '--full-refresh-on-split/--no-full-refresh-on-split',
+        help='Automatically re-fetch the full cached span if overlap detects a split.',
+    ),
+    json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
+) -> None:
+    """Incrementally pull the latest bars into existing cached Parquet datasets."""
+    try:
+        from quanteval.data import DataCatalog
+
+        catalog = DataCatalog(cache_dir=cache_dir)
+        results = catalog.sync(
+            provider=provider,
+            symbol=symbol,
+            timeframe=tf,
+            end=end,
+            full_refresh_on_split=full_refresh_on_split,
+        )
+        updated_count = sum(1 for r in results if r['status'] in ('updated', 'rebuilt_split'))
+        up_to_date_count = sum(1 for r in results if r['status'] == 'up_to_date')
+        payload = {
+            'cache_dir': str(cache_dir),
+            'count': len(results),
+            'updated': updated_count,
+            'up_to_date': up_to_date_count,
+            'results': results,
+        }
+        if json_output:
+            _emit_json(payload)
+            return
+
+        console = Console()
+        if not results:
+            console.print(f'No cached datasets matched in {cache_dir}')
+            return
+        table = Table(title='Cache Pull Summary')
+        for col in ('Provider', 'Symbol', 'TF', 'Status', '+Rows', 'Old End', 'New End'):
+            table.add_column(col)
+        for r in results:
+            table.add_row(
+                str(r['provider']),
+                str(r['symbol']),
+                str(r['timeframe']),
+                str(r['status']),
+                f'{int(r["added_rows"]):+d}',
+                str(r['old_end']),
+                str(r['new_end']),
+            )
+        console.print(table)
+    except (QuantEvalError, ValueError) as exc:
+        _fail(str(exc), json_output=json_output)
+
+
 # ---------------------------------------------------------------------------
 # schema subcommand
 # ---------------------------------------------------------------------------
