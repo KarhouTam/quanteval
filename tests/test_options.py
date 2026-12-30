@@ -603,3 +603,16 @@ def test_overlay_min_half_spread_trading_time_0dte_and_raw_spot() -> None:
     )
     assert ot.entry_premium - expected_mid >= 0.01 - 1e-9
     assert ot.spread_cost >= 0.02 * ot.contracts * 100 - 1e-9
+
+
+def test_option_overlay_broker_presets() -> None:
+    schwab_opt = OptionOverlayConfig.for_broker('schwab', dte=7)
+    assert schwab_opt.commission_per_contract == pytest.approx(0.65)
+    assert schwab_opt.dte == 7
+
+    fosun_opt = OptionOverlayConfig.for_broker('fosun', target_delta=0.55)
+    assert fosun_opt.commission_per_contract == pytest.approx(0.86)
+    assert fosun_opt.target_delta == pytest.approx(0.55)
+
+    with pytest.raises(ValueError, match='Unknown broker preset'):
+        OptionOverlayConfig.for_broker('unknown_broker')

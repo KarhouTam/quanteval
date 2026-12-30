@@ -24,6 +24,7 @@ from quanteval.dsl import (
 from quanteval.exceptions import DataError, DSLError, QuantEvalError
 from quanteval.types import (
     BacktestResult,
+    CostConfig,
     ExecutionConfig,
     OptionOverlayConfig,
     OptionOverlayResult,
@@ -75,6 +76,54 @@ def _make_option_overlay(default_config: OptionOverlayConfig) -> OptionModel:
             )
 
     return _ConfiguredOptionOverlay()
+
+
+def _resolve_costs(
+    base_costs: CostConfig,
+    *,
+    cost_preset: str | None = None,
+    slippage_bps: float | None = None,
+    stop_slippage_mult: float | None = None,
+    commission_per_share: float | None = None,
+    min_commission: float | None = None,
+) -> CostConfig:
+    costs = CostConfig.preset(cost_preset) if cost_preset is not None else base_costs
+    updates: dict[str, float] = {}
+    if slippage_bps is not None:
+        updates['slippage_bps'] = slippage_bps
+    if stop_slippage_mult is not None:
+        updates['stop_slippage_mult'] = stop_slippage_mult
+    if commission_per_share is not None:
+        updates['commission_per_share'] = commission_per_share
+    if min_commission is not None:
+        updates['min_commission'] = min_commission
+    return costs.model_copy(update=updates) if updates else costs
+
+
+def _resolve_option_config(
+    *,
+    cost_preset: str | None,
+    option_delta: float,
+    option_dte: int,
+    option_risk_pct: float,
+    option_spread_bps: float | None = None,
+    option_min_half_spread: float | None = None,
+    option_commission: float | None = None,
+) -> OptionOverlayConfig:
+    overrides: dict[str, Any] = {
+        'target_delta': option_delta,
+        'dte': option_dte,
+        'max_risk_pct': option_risk_pct,
+    }
+    if option_spread_bps is not None:
+        overrides['spread_bps'] = option_spread_bps
+    if option_min_half_spread is not None:
+        overrides['min_half_spread'] = option_min_half_spread
+    if option_commission is not None:
+        overrides['commission_per_contract'] = option_commission
+    if cost_preset is not None:
+        return OptionOverlayConfig.for_broker(cost_preset, **overrides)
+    return OptionOverlayConfig(**overrides)
 
 
 def _sanitize_json(obj: Any) -> Any:
@@ -875,6 +924,21 @@ def backtest(
     end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
     refresh: bool = typer.Option(False, '--refresh/--no-refresh', help='Bypass local cache.'),
     initial_capital: float = typer.Option(100_000.0, '--initial-capital', help='Starting capital.'),
+    cost_preset: str | None = typer.Option(
+        None, '--cost-preset', help='Broker cost preset: schwab|fosun.'
+    ),
+    slippage_bps: float | None = typer.Option(
+        None, '--slippage-bps', help='Override one-way entry/exit slippage in bps.'
+    ),
+    stop_slippage_mult: float | None = typer.Option(
+        None, '--stop-slippage-mult', help='Override stop-order slippage multiplier.'
+    ),
+    commission_per_share: float | None = typer.Option(
+        None, '--commission-per-share', help='Override per-share commission/fee ($).'
+    ),
+    min_commission: float | None = typer.Option(
+        None, '--min-commission', help='Override minimum commission/fee per order ($).'
+    ),
     options: bool = typer.Option(
         False, '--options/--no-options', help='Run Black-Scholes overlay.'
     ),
@@ -883,12 +947,29 @@ def backtest(
     option_risk_pct: float = typer.Option(
         0.05, '--option-risk-pct', help='Max equity fraction risked per option trade.'
     ),
+    option_spread_bps: float | None = typer.Option(
+        None, '--option-spread-bps', help='Override option round-trip spread in bps.'
+    ),
+    option_min_half_spread: float | None = typer.Option(
+        None, '--option-min-half-spread', help='Override option min half-spread ($/share).'
+    ),
+    option_commission: float | None = typer.Option(
+        None, '--option-commission', help='Override option commission/fee ($/contract).'
+    ),
     ledger: Path | None = typer.Option(None, '--ledger', help='Optional ledger dir to log run.'),
     json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
 ) -> None:
     """Run a single strategy backtest on FastBacktestEngine or PyneCoreBackend."""
     try:
         spec = _load_strategy_spec(spec_path)
+        costs = _resolve_costs(
+            spec.costs,
+            cost_preset=cost_preset,
+            slippage_bps=slippage_bps,
+            stop_slippage_mult=stop_slippage_mult,
+            commission_per_share=commission_per_share,
+            min_commission=min_commission,
+        )
         sym = (symbol or (spec.symbols[0] if spec.symbols else 'QQQ')).strip().upper()
         timeframe = Timeframe.parse(tf) if tf is not None else spec.timeframe
         df = _load_bars(
@@ -905,7 +986,7 @@ def backtest(
         engine = _make_engine(backend)
         exec_cfg = ExecutionConfig(
             initial_capital=initial_capital,
-            costs=spec.costs,
+            costs=costs,
             session=spec.session,
             risk=spec.risk,
         )
@@ -915,10 +996,14 @@ def backtest(
         if options:
             from quanteval.options import BlackScholesOptionOverlay
 
-            opt_cfg = OptionOverlayConfig(
-                target_delta=option_delta,
-                dte=option_dte,
-                max_risk_pct=option_risk_pct,
+            opt_cfg = _resolve_option_config(
+                cost_preset=cost_preset,
+                option_delta=option_delta,
+                option_dte=option_dte,
+                option_risk_pct=option_risk_pct,
+                option_spread_bps=option_spread_bps,
+                option_min_half_spread=option_min_half_spread,
+                option_commission=option_commission,
             )
             opt_result = BlackScholesOptionOverlay().simulate(result, config=opt_cfg)
 
@@ -1000,6 +1085,21 @@ def evaluate(
     start: str | None = typer.Option(None, '--start', help='Start date/timestamp.'),
     end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
     refresh: bool = typer.Option(False, '--refresh/--no-refresh', help='Bypass local cache.'),
+    cost_preset: str | None = typer.Option(
+        None, '--cost-preset', help='Broker cost preset: schwab|fosun.'
+    ),
+    slippage_bps: float | None = typer.Option(
+        None, '--slippage-bps', help='Override one-way entry/exit slippage in bps.'
+    ),
+    stop_slippage_mult: float | None = typer.Option(
+        None, '--stop-slippage-mult', help='Override stop-order slippage multiplier.'
+    ),
+    commission_per_share: float | None = typer.Option(
+        None, '--commission-per-share', help='Override per-share commission/fee ($).'
+    ),
+    min_commission: float | None = typer.Option(
+        None, '--min-commission', help='Override minimum commission/fee per order ($).'
+    ),
     parity: bool = typer.Option(
         False, '--parity/--no-parity', help='Verify Fast vs PyneCore parity in Stage 2.'
     ),
@@ -1008,6 +1108,15 @@ def evaluate(
     option_dte: int = typer.Option(14, '--option-dte', help='Target option DTE in calendar days.'),
     option_risk_pct: float = typer.Option(
         0.05, '--option-risk-pct', help='Max equity fraction risked per option trade.'
+    ),
+    option_spread_bps: float | None = typer.Option(
+        None, '--option-spread-bps', help='Override option round-trip spread in bps.'
+    ),
+    option_min_half_spread: float | None = typer.Option(
+        None, '--option-min-half-spread', help='Override option min half-spread ($/share).'
+    ),
+    option_commission: float | None = typer.Option(
+        None, '--option-commission', help='Override option commission/fee ($/contract).'
     ),
     unlock_holdout: bool = typer.Option(
         True, '--unlock-holdout/--no-holdout', help='Evaluate Stage 3 sealed holdout.'
@@ -1025,6 +1134,16 @@ def evaluate(
         from quanteval.rsi import ExperimentLedger, GateConfig, PromotionPipeline
 
         spec = _load_strategy_spec(spec_path)
+        resolved_costs = _resolve_costs(
+            spec.costs,
+            cost_preset=cost_preset,
+            slippage_bps=slippage_bps,
+            stop_slippage_mult=stop_slippage_mult,
+            commission_per_share=commission_per_share,
+            min_commission=min_commission,
+        )
+        if resolved_costs != spec.costs:
+            spec = spec.model_copy(update={'costs': resolved_costs})
         sym = (symbol or (spec.symbols[0] if spec.symbols else 'QQQ')).strip().upper()
         timeframe = Timeframe.parse(tf) if tf is not None else spec.timeframe
         gate_cfg = GateConfig.preset(preset.strip().lower())  # type: ignore[arg-type]
@@ -1078,10 +1197,14 @@ def evaluate(
             parity_verifier = TradingViewParityChecker()
         option_model = (
             _make_option_overlay(
-                OptionOverlayConfig(
-                    target_delta=option_delta,
-                    dte=option_dte,
-                    max_risk_pct=option_risk_pct,
+                _resolve_option_config(
+                    cost_preset=cost_preset,
+                    option_delta=option_delta,
+                    option_dte=option_dte,
+                    option_risk_pct=option_risk_pct,
+                    option_spread_bps=option_spread_bps,
+                    option_min_half_spread=option_min_half_spread,
+                    option_commission=option_commission,
                 )
             )
             if options
@@ -1149,6 +1272,21 @@ def search(
     start: str | None = typer.Option(None, '--start', help='Start date/timestamp.'),
     end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
     refresh: bool = typer.Option(False, '--refresh/--no-refresh', help='Bypass local cache.'),
+    cost_preset: str | None = typer.Option(
+        None, '--cost-preset', help='Broker cost preset: schwab|fosun.'
+    ),
+    slippage_bps: float | None = typer.Option(
+        None, '--slippage-bps', help='Override one-way entry/exit slippage in bps.'
+    ),
+    stop_slippage_mult: float | None = typer.Option(
+        None, '--stop-slippage-mult', help='Override stop-order slippage multiplier.'
+    ),
+    commission_per_share: float | None = typer.Option(
+        None, '--commission-per-share', help='Override per-share commission/fee ($).'
+    ),
+    min_commission: float | None = typer.Option(
+        None, '--min-commission', help='Override minimum commission/fee per order ($).'
+    ),
     ledger: Path = typer.Option(Path('runs/ledger'), '--ledger', help='Experiment ledger dir.'),
     out_best: Path | None = typer.Option(None, '--out-best', help='Write best spec YAML/JSON.'),
     seed: int = typer.Option(42, '--seed', help='Deterministic random seed.'),
@@ -1157,6 +1295,16 @@ def search(
     """Run evolutionary AST mutation search or parameter grid/random search."""
     try:
         spec = _load_strategy_spec(spec_path)
+        resolved_costs = _resolve_costs(
+            spec.costs,
+            cost_preset=cost_preset,
+            slippage_bps=slippage_bps,
+            stop_slippage_mult=stop_slippage_mult,
+            commission_per_share=commission_per_share,
+            min_commission=min_commission,
+        )
+        if resolved_costs != spec.costs:
+            spec = spec.model_copy(update={'costs': resolved_costs})
         sym = (symbol or (spec.symbols[0] if spec.symbols else 'QQQ')).strip().upper()
         timeframe = Timeframe.parse(tf) if tf is not None else spec.timeframe
         df = _load_bars(
@@ -1272,6 +1420,11 @@ def pine_compile(
         'strategy', '--mode', help='Pine output mode for StrategySpec: strategy or indicator.'
     ),
     target: str = typer.Option('pine', '--target', help='Compilation target: pine or pyne.'),
+    reference_price: float | None = typer.Option(
+        None,
+        '--reference-price',
+        help='Optional underlying reference price ($) to convert slippage_bps to ticks.',
+    ),
     out: Path | None = typer.Option(None, '--out', '-o', help='Optional output script path.'),
     validate: bool = typer.Option(
         True, '--validate/--no-validate', help='Validate generated script.'
@@ -1289,7 +1442,7 @@ def pine_compile(
             code = (
                 compiler.compile_indicator(spec)
                 if isinstance(spec, IndicatorSpec)
-                else compiler.compile_strategy(spec, mode=mode)
+                else compiler.compile_strategy(spec, mode=mode, reference_price=reference_price)
             )
         elif target_key == 'pyne':
             from quanteval.pine.pyne_compiler import PyneCoreCompiler
@@ -1618,11 +1771,35 @@ def report(
     start: str | None = typer.Option(None, '--start', help='Start date/timestamp.'),
     end: str | None = typer.Option(None, '--end', help='End date/timestamp.'),
     refresh: bool = typer.Option(False, '--refresh/--no-refresh', help='Bypass local cache.'),
+    cost_preset: str | None = typer.Option(
+        None, '--cost-preset', help='Broker cost preset: schwab|fosun.'
+    ),
+    slippage_bps: float | None = typer.Option(
+        None, '--slippage-bps', help='Override one-way entry/exit slippage in bps.'
+    ),
+    stop_slippage_mult: float | None = typer.Option(
+        None, '--stop-slippage-mult', help='Override stop-order slippage multiplier.'
+    ),
+    commission_per_share: float | None = typer.Option(
+        None, '--commission-per-share', help='Override per-share commission/fee ($).'
+    ),
+    min_commission: float | None = typer.Option(
+        None, '--min-commission', help='Override minimum commission/fee per order ($).'
+    ),
     options: bool = typer.Option(False, '--options/--no-options', help='Include option overlay.'),
     option_delta: float = typer.Option(0.60, '--option-delta', help='Target option abs(delta).'),
     option_dte: int = typer.Option(14, '--option-dte', help='Target option DTE in calendar days.'),
     option_risk_pct: float = typer.Option(
         0.05, '--option-risk-pct', help='Max equity fraction risked per option trade.'
+    ),
+    option_spread_bps: float | None = typer.Option(
+        None, '--option-spread-bps', help='Override option round-trip spread in bps.'
+    ),
+    option_min_half_spread: float | None = typer.Option(
+        None, '--option-min-half-spread', help='Override option min half-spread ($/share).'
+    ),
+    option_commission: float | None = typer.Option(
+        None, '--option-commission', help='Override option commission/fee ($/contract).'
     ),
     title: str | None = typer.Option(None, '--title', help='Custom HTML report title.'),
     json_output: bool = typer.Option(False, '--json', help='Emit machine-readable JSON.'),
@@ -1630,6 +1807,14 @@ def report(
     """Run a backtest and save a self-contained HTML tearsheet report."""
     try:
         spec = _load_strategy_spec(spec_path)
+        costs = _resolve_costs(
+            spec.costs,
+            cost_preset=cost_preset,
+            slippage_bps=slippage_bps,
+            stop_slippage_mult=stop_slippage_mult,
+            commission_per_share=commission_per_share,
+            min_commission=min_commission,
+        )
         sym = (symbol or (spec.symbols[0] if spec.symbols else 'QQQ')).strip().upper()
         timeframe = Timeframe.parse(tf) if tf is not None else spec.timeframe
         df = _load_bars(
@@ -1644,16 +1829,25 @@ def report(
             refresh=refresh,
         )
         engine = _make_engine(backend)
-        result = engine.run(spec, df, symbol=sym, timeframe=timeframe)
+        exec_cfg = ExecutionConfig(
+            costs=costs,
+            session=spec.session,
+            risk=spec.risk,
+        )
+        result = engine.run(spec, df, symbol=sym, timeframe=timeframe, execution=exec_cfg)
 
         opt_result: OptionOverlayResult | None = None
         if options:
             from quanteval.options import BlackScholesOptionOverlay
 
-            opt_cfg = OptionOverlayConfig(
-                target_delta=option_delta,
-                dte=option_dte,
-                max_risk_pct=option_risk_pct,
+            opt_cfg = _resolve_option_config(
+                cost_preset=cost_preset,
+                option_delta=option_delta,
+                option_dte=option_dte,
+                option_risk_pct=option_risk_pct,
+                option_spread_bps=option_spread_bps,
+                option_min_half_spread=option_min_half_spread,
+                option_commission=option_commission,
             )
             opt_result = BlackScholesOptionOverlay().simulate(result, config=opt_cfg)
 

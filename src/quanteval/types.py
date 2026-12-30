@@ -154,6 +154,7 @@ class CostConfig(BaseModel):
     commission_per_share: float = Field(default=0.0, ge=0.0)
     commission_bps: float = Field(default=0.0, ge=0.0)
     slippage_bps: float = Field(default=1.0, ge=0.0)
+    stop_slippage_mult: float = Field(default=1.0, ge=1.0, le=10.0)
     min_commission: float = Field(default=0.0, ge=0.0)
 
     @classmethod
@@ -171,12 +172,74 @@ class CostConfig(BaseModel):
             min_commission=1.0,
         )
 
+    @classmethod
+    def schwab(
+        cls,
+        *,
+        slippage_bps: float = 1.0,
+        stop_slippage_mult: float = 2.0,
+    ) -> CostConfig:
+        """Charles Schwab online US stocks/ETFs ($0 commission, 2x stop slippage)."""
+        return cls(
+            commission_per_share=0.0,
+            commission_bps=0.0,
+            slippage_bps=slippage_bps,
+            stop_slippage_mult=stop_slippage_mult,
+            min_commission=0.0,
+        )
+
+    @classmethod
+    def fosun(
+        cls,
+        *,
+        slippage_bps: float = 1.0,
+        stop_slippage_mult: float = 2.0,
+    ) -> CostConfig:
+        """Fosun Wealth HK online US stocks/ETFs (commission-waived promo tier).
+
+        Combines $0.005/share platform fee ($0.99 min) + $0.003/share settlement fee
+        ($0.008/share, $0.99 min per order) with 2x stop-order slippage.
+        """
+        return cls(
+            commission_per_share=0.008,
+            commission_bps=0.0,
+            slippage_bps=slippage_bps,
+            stop_slippage_mult=stop_slippage_mult,
+            min_commission=0.99,
+        )
+
+    @classmethod
+    def preset(
+        cls,
+        name: str,
+        *,
+        slippage_bps: float | None = None,
+        stop_slippage_mult: float | None = None,
+    ) -> CostConfig:
+        """Return a named broker cost preset (``schwab`` or ``fosun``)."""
+        key = name.strip().lower()
+        factories = {
+            'schwab': cls.schwab,
+            'fosun': cls.fosun,
+        }
+        factory = factories.get(key)
+        if factory is None:
+            supported = ', '.join(sorted(factories))
+            raise ValueError(f'Unknown cost preset {name!r}. Supported: {supported}')
+        kwargs: dict[str, float] = {}
+        if slippage_bps is not None:
+            kwargs['slippage_bps'] = slippage_bps
+        if stop_slippage_mult is not None:
+            kwargs['stop_slippage_mult'] = stop_slippage_mult
+        return factory(**kwargs)
+
     def scaled(self, factor: float) -> CostConfig:
         """Return a cost config with all fees and slippage scaled by ``factor``."""
         return CostConfig(
             commission_per_share=self.commission_per_share * factor,
             commission_bps=self.commission_bps * factor,
             slippage_bps=self.slippage_bps * factor,
+            stop_slippage_mult=self.stop_slippage_mult,
             min_commission=self.min_commission * factor,
         )
 
@@ -354,6 +417,26 @@ class OptionOverlayConfig(BaseModel):
     max_risk_pct: float = Field(default=0.02, gt=0.001, le=0.5)
     contract_multiplier: int = Field(default=100, ge=1)
     min_option_price: float = Field(default=0.05, gt=0.0)
+
+    @classmethod
+    def for_broker(cls, broker: str, **overrides: Any) -> OptionOverlayConfig:
+        """Return an ``OptionOverlayConfig`` with broker-calibrated per-contract fees.
+
+        Supported brokers:
+        - ``schwab``: $0.65/contract online US equity options
+        - ``fosun``: $0.86/contract ($0.65 platform + $0.18 settlement + ~$0.025 ORF/CAT)
+        """
+        key = broker.strip().lower()
+        defaults: dict[str, dict[str, Any]] = {
+            'schwab': {'commission_per_contract': 0.65},
+            'fosun': {'commission_per_contract': 0.86},
+        }
+        base = defaults.get(key)
+        if base is None:
+            supported = ', '.join(sorted(defaults))
+            raise ValueError(f'Unknown broker preset {broker!r}. Supported: {supported}')
+        merged = {**base, **overrides}
+        return cls(**merged)
 
 
 class OptionTrade(BaseModel):

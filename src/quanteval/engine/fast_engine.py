@@ -272,7 +272,12 @@ class FastBacktestEngine:
         ) -> None:
             nonlocal realized_equity, trade_counter
             is_buy = current.side is Side.SHORT
-            exit_fill = _apply_slippage(raw_exit, is_buy=is_buy, slippage_bps=costs.slippage_bps)
+            exit_slip_bps = (
+                costs.slippage_bps * costs.stop_slippage_mult
+                if reason in (ExitReason.STOP_LOSS, ExitReason.TRAILING_STOP)
+                else costs.slippage_bps
+            )
+            exit_fill = _apply_slippage(raw_exit, is_buy=is_buy, slippage_bps=exit_slip_bps)
             exit_slip = abs(exit_fill - raw_exit) * current.qty
             exit_comm = _leg_commission(exit_fill, current.qty, costs)
 

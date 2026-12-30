@@ -883,3 +883,77 @@ def test_cli_data_pull_syncs_cached_datasets(tmp_path, qqq_5m_bars, monkeypatch)
     assert payload['updated'] == 1
     assert payload['results'][0]['added_rows'] == 2 * 78
     assert payload['results'][0]['status'] == 'updated'
+
+
+def test_cli_broker_cost_presets_and_overrides(qqq_5m_bars, tmp_path):
+    qqq_pq = tmp_path / 'qqq_5m.parquet'
+    qqq_5m_bars.to_parquet(qqq_pq)
+    strat_yaml = LIBRARY_DIR / 'strategies' / 'qqq_5m_vwap_ema_mtf.yaml'
+
+    res_fosun = runner.invoke(
+        app,
+        [
+            'backtest',
+            str(strat_yaml),
+            '--data',
+            str(qqq_pq),
+            '--cost-preset',
+            'fosun',
+            '--options',
+            '--option-risk-pct',
+            '0.15',
+            '--json',
+        ],
+    )
+    assert res_fosun.exit_code == 0, res_fosun.output
+    fosun_json = json.loads(res_fosun.stdout)
+    assert fosun_json['metadata']['execution']['costs']['commission_per_share'] == pytest.approx(
+        0.008
+    )
+    assert fosun_json['metadata']['execution']['costs']['min_commission'] == pytest.approx(0.99)
+    assert fosun_json['metadata']['execution']['costs']['stop_slippage_mult'] == pytest.approx(2.0)
+    assert fosun_json['option_overlay']['config']['commission_per_contract'] == pytest.approx(0.86)
+    assert fosun_json['summary']['total_commission'] > 0.0
+
+    res_override = runner.invoke(
+        app,
+        [
+            'backtest',
+            str(strat_yaml),
+            '--data',
+            str(qqq_pq),
+            '--cost-preset',
+            'schwab',
+            '--slippage-bps',
+            '2.5',
+            '--stop-slippage-mult',
+            '3.0',
+            '--options',
+            '--option-risk-pct',
+            '0.15',
+            '--option-spread-bps',
+            '80.0',
+            '--option-min-half-spread',
+            '0.02',
+            '--option-commission',
+            '0.50',
+            '--json',
+        ],
+    )
+    assert res_override.exit_code == 0, res_override.output
+    ov_json = json.loads(res_override.stdout)
+    assert ov_json['metadata']['execution']['costs']['slippage_bps'] == pytest.approx(2.5)
+    assert ov_json['metadata']['execution']['costs']['stop_slippage_mult'] == pytest.approx(3.0)
+    assert ov_json['option_overlay']['config']['spread_bps'] == pytest.approx(80.0)
+    assert ov_json['option_overlay']['config']['min_half_spread'] == pytest.approx(0.02)
+    assert ov_json['option_overlay']['config']['commission_per_contract'] == pytest.approx(0.50)
+
+    for cmd in (
+        ['evaluate', '--help'],
+        ['search', '--help'],
+        ['report', '--help'],
+    ):
+        res_help = runner.invoke(app, cmd)
+        assert res_help.exit_code == 0
+        assert '--cost-preset' in res_help.stdout
+        assert '--slippage-bps' in res_help.stdout

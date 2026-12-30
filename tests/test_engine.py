@@ -532,3 +532,55 @@ def test_fast_engine_early_close_flatten_and_raw_trade_prices():
     assert t.raw_exit_price == pytest.approx(650.0)
     assert t.entry_price == pytest.approx(650.65)
     assert t.exit_price == pytest.approx(649.35)
+
+
+def test_broker_cost_presets_and_stop_slippage_mult():
+    schwab = CostConfig.preset('schwab')
+    assert schwab.commission_per_share == 0.0
+    assert schwab.min_commission == 0.0
+    assert schwab.slippage_bps == 1.0
+    assert schwab.stop_slippage_mult == 2.0
+
+    fosun = CostConfig.preset('fosun')
+    assert fosun.commission_per_share == pytest.approx(0.008)
+    assert fosun.min_commission == pytest.approx(0.99)
+    assert fosun.slippage_bps == 1.0
+    assert fosun.stop_slippage_mult == 2.0
+
+    stressed = fosun.scaled(2.0)
+    assert stressed.commission_per_share == pytest.approx(0.016)
+    assert stressed.min_commission == pytest.approx(1.98)
+    assert stressed.slippage_bps == pytest.approx(2.0)
+    assert stressed.stop_slippage_mult == pytest.approx(2.0)
+
+    with pytest.raises(ValueError, match='Unknown cost preset'):
+        CostConfig.preset('unknown_broker')
+
+    df = _bars_from_rows(
+        [
+            (100.0, 100.5, 99.5, 100.0),
+            (100.0, 100.5, 99.5, 100.0),
+            (100.0, 100.2, 94.0, 95.0),
+        ]
+    )
+    spec = StrategySpec(
+        name='stop_slip_test',
+        timeframe=Timeframe.M5,
+        long_entry=bar_index.eq(0).build(),
+        risk=RiskConfig(stop_loss_pct=0.05),
+    )
+    res = FastBacktestEngine().run(
+        spec,
+        df,
+        execution=ExecutionConfig(
+            costs=CostConfig(slippage_bps=10.0, stop_slippage_mult=2.5),
+            risk=spec.risk,
+        ),
+    )
+    assert len(res.trades) == 1
+    t = res.trades[0]
+    assert t.exit_reason is ExitReason.STOP_LOSS
+    assert t.entry_price == pytest.approx(100.10)
+    expected_raw_stop = 100.10 * 0.95
+    assert t.raw_exit_price == pytest.approx(expected_raw_stop)
+    assert t.exit_price == pytest.approx(expected_raw_stop * (1.0 - 25.0 / 10_000.0))

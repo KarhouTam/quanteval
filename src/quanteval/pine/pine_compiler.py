@@ -866,7 +866,9 @@ def _emit_param_input(var_name: str, param_name: str, spec: ParamSpec) -> str:
     return f'{var_name} = {fn}({spec.default!r}, {", ".join(kwargs)})'
 
 
-def _emit_commission_kwargs(costs: CostConfig) -> list[str]:
+def _emit_commission_kwargs(
+    costs: CostConfig, *, reference_price: float | None = None
+) -> list[str]:
     kwargs: list[str] = []
     if costs.commission_per_share > 0.0:
         kwargs.append('commission_type=strategy.commission.cash_per_contract')
@@ -877,7 +879,11 @@ def _emit_commission_kwargs(costs: CostConfig) -> list[str]:
     else:
         kwargs.append('commission_type=strategy.commission.percent')
         kwargs.append('commission_value=0.0')
-    kwargs.append(f'slippage={int(round(costs.slippage_bps))}')
+    if costs.slippage_bps > 0.0 and reference_price is not None and reference_price > 0.0:
+        ticks = int(round(reference_price * (costs.slippage_bps / 10_000.0) / 0.01))
+    else:
+        ticks = int(round(costs.slippage_bps))
+    kwargs.append(f'slippage={max(0, ticks)}')
     return kwargs
 
 
@@ -1277,6 +1283,7 @@ class PineV6Compiler:
         spec: StrategySpec,
         *,
         mode: str = 'strategy',
+        reference_price: float | None = None,
     ) -> str:
         """Compile a StrategySpec into Pine Script v6 (``strategy`` or ``indicator`` mode)."""
         if mode not in {'strategy', 'indicator'}:
@@ -1352,7 +1359,7 @@ class PineV6Compiler:
                 'initial_capital=100000.0',
                 'default_qty_type=strategy.percent_of_equity',
                 f'default_qty_value={qty_pct!r}',
-                *_emit_commission_kwargs(spec.costs),
+                *_emit_commission_kwargs(spec.costs, reference_price=reference_price),
                 'margin_long=0',
                 'margin_short=0',
                 'process_orders_on_close=false',

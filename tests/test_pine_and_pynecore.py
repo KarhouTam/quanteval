@@ -755,3 +755,15 @@ def test_parity_end_of_data_zero_bar_mtf_is_last_bar_and_entry_bar_stop(qqq_5m_b
         pyne_spike, fast_spike, timing_tol_bars=0
     )
     assert spike_parity.passed, spike_parity.diffs
+
+
+def test_pine_v6_slippage_bps_to_ticks_conversion():
+    spec = StrategySpec(
+        name='pine_slip_ticks',
+        timeframe=Timeframe.M5,
+        long_entry=(close > open_).build(),
+        costs=CostConfig.schwab(slippage_bps=1.0),
+    )
+    pine_code = PineV6Compiler().compile_strategy(spec, reference_price=680.0)
+    assert 'slippage=7' in pine_code
+    assert PineV6Validator.validate(pine_code).valid
